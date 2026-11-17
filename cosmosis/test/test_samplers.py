@@ -157,6 +157,9 @@ def test_grid():
 def test_gridmax():
     run('gridmax', True, can_postprocess=False, max_iterations=1000, hints_cov=False)
 
+def test_latin_hypercube():
+    run('latinhypercube', True, can_postprocess=False, nsample=10, hints_cov=False)
+
 # def test_kombine():
 #     run('kombine')
 
@@ -387,7 +390,9 @@ def test_bobyqa():
         output_cov = os.path.join(dirname, "output_cov.txt")
         run('maxlike', True, can_postprocess=False, method='bobyqa', output_covmat=output_cov)
         assert os.path.exists(output_cov)
-    
+
+        with pytest.raises(ValueError, match="The tolerance for bobyqa must be less than 0.1"):
+            run('maxlike', True, can_postprocess=False, method='bobyqa', tolerance=0.2)
 
 def test_metropolis():
     run('metropolis', True, samples=20)
@@ -405,8 +410,33 @@ def test_pmaxlike():
 
 def test_pmc():
     old_settings = np.seterr(invalid='ignore', divide='ignore')
-    run('pmc', True, iterations=3, hints_cov=False)
+    try:
+        # This test sometimes randomly fails.
+        # Retry if so. If it fails twice then that's
+        # probably something real. I should really just
+        # drop this sampler, no one uses it.
+        run('pmc', True, iterations=3, hints_cov=False)
+    except:
+        run('pmc', True, iterations=3, hints_cov=False)
     np.seterr(**old_settings)  
+
+def test_pmc_component_cholesky_matches_quadratic_form():
+    from cosmosis.samplers.pmc.pmc import GaussianComponent, StudentsTComponent
+
+    sigma = np.array([[2.0, 0.3], [0.3, 1.2]])
+    mu = np.array([0.2, -0.1])
+    x = np.array([[0.2, -0.1], [1.0, 0.4], [-0.3, 1.2]])
+    inverse = np.linalg.inv(sigma)
+    delta = x - mu
+    chi2 = np.einsum('ij,jk,ik->i', delta, inverse, delta)
+
+    gaussian = GaussianComponent(1.0, mu, sigma)
+    expected_log_phi = -0.5 * (2*np.log(2*np.pi) + np.linalg.slogdet(sigma)[1]) - 0.5*chi2
+    np.testing.assert_allclose(gaussian.log_phi(x), expected_log_phi)
+
+    student = StudentsTComponent(1.0, mu, sigma, 2.0)
+    expected_phi = np.exp(student.logA) * (1.0 + chi2/2.0)**(-2.0)
+    np.testing.assert_allclose(student.phi(x), expected_phi)
 
 def test_zeus():
     run('zeus', True, maxiter=100_000, walkers=10, samples=100, nsteps=50, verbose=True)

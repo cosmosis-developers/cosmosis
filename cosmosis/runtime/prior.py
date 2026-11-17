@@ -171,6 +171,11 @@ class TabulatedPDF(Prior):
         pdf = pdf[(xarray >= self.lower)*(xarray <= self.upper)]
         xarray = xarray[(xarray >= self.lower)*(xarray <= self.upper)]
 
+        # Check densities before adjacent values are added for integration:
+        # a positive neighbor can otherwise hide a negative table entry.
+        if not np.all(pdf >= 0.):
+            raise ValueError('Negative probability found in TabulatedPDF.', function_filename)
+
         # Set up pdf, so cumsum basically does a cumulative trapz integral
         # On Python 3.4, doing pdf[1:] += pdf[:-1] the last value gets messed up.
         # Writing it this way works.  (Maybe slightly slower though, so if we stop
@@ -182,7 +187,7 @@ class TabulatedPDF(Prior):
 
         # Check that the probability is nonnegative
         if not np.all(pdf >= 0.):
-            raise ValueError('Negative probability found in TabulatedPDF.',function)
+            raise ValueError('Negative probability found in TabulatedPDF.', function_filename)
 
         # Compute the cumulative distribution function = int(pdf(x),x)
         cdf = np.cumsum(pdf)
@@ -449,6 +454,10 @@ class TruncatedExponentialPrior(Prior):
 
     def __init__(self, beta, lower, upper):
         u"""Create a distribution with ‘half-life’ `beta`, `lower` bound of non-zero probability, and `upper` bound."""
+        if not np.isfinite(beta) or beta <= 0:
+            raise ValueError("Exponential prior beta must be finite and positive")
+        if not np.isfinite(lower) or not np.isfinite(upper) or upper < 0 or upper < lower:
+            raise ValueError("Exponential prior bounds must be finite and ordered")
         self.beta = beta
         self.log_beta = np.log(beta)
         if lower<0:
@@ -499,6 +508,10 @@ class TruncatedOneoverxPrior(Prior):
 
     def __init__(self, lower, upper):
         u"""Create a distribution with 1/x, `lower` bound of non-zero probability, and `upper` bound."""
+        if not np.isfinite(upper) or upper <= 0:
+            raise ValueError("1/x prior upper bound must be finite and positive")
+        if not np.isfinite(lower) or lower >= upper:
+            raise ValueError("1/x prior bounds must be finite and ordered")
         if lower<=0:
             lower = np.nextafter(0, 1)
         self.lower = lower

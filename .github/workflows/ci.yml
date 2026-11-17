@@ -20,16 +20,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [3.7, 3.8, 3.9, "3.10", 3.11, 3.12]
+        python-version: ["3.10", 3.11, 3.12, 3.13, 3.14]
         # macos13 runs on until and macos14 now runs on arm64
-        os: [ubuntu-20.04, macos-latest]
+        os: [ubuntu-latest, macos-latest]
+        # GitHub limits concurrent macOS runners, so only test the newest python there
         exclude:
-          # Python 3.7 is not available on M1 Mac homebrew
           - os: macos-latest
-            python-version: 3.7
+            python-version: "3.10"
+          - os: macos-latest
+            python-version: 3.11
+          - os: macos-latest
+            python-version: 3.12
+          - os: macos-latest
+            python-version: 3.13
         include:
-          - os: ubuntu-20.04
-            INSTALL_DEPS: sudo apt-get update && sudo apt-get -y install gfortran-7 swig libopenmpi-dev openmpi-bin libopenblas-dev && sudo ln -s `which gfortran-7` /usr/local/bin/gfortran
+          - os: ubuntu-latest
+            INSTALL_DEPS: sudo apt-get update && sudo apt-get -y install gfortran-11 swig libopenmpi-dev openmpi-bin libopenblas-dev && sudo ln -s `which gfortran-11` /usr/local/bin/gfortran
           - os: macos-latest
             # Different versions of homebrew put the gfortran in different
             INSTALL_DEPS: >
@@ -68,18 +74,8 @@ jobs:
     - name: Install python dependencies
       run: |
         python -m pip install --upgrade pip
-        if [[ "${{ matrix.python-version }}" == '3.7' || "${{ matrix.python-version}}" == '3.8' ]]; then
-          pip install "numpy<2"
-        else
-          pip install "numpy>=2"
-        fi
-        pip install -vv .
-        pip install --no-binary=mpi4py mpi4py astropy pytest pytest-cov getdist derivative numdifftools
-
-    - name: Install PocoMC
-      if: matrix.python-version != '3.7'
-      run: |
-        pip install pocomc==1.2.6
+        pip install -v .
+        pip install --no-binary=mpi4py mpi4py astropy pytest pytest-cov getdist derivative numdifftools pocomc==1.2.6
 
     - name: Test with pytest
       run: |
@@ -87,11 +83,12 @@ jobs:
         # This changes the logging behaviour to prevent an unwanted interaction
         # with how pytest deals with logs:
         export COSMOSIS_TESTING=1
+        export PYTHONFAULTHANDLER=1
         mkdir tmp && cd tmp && pytest --pyargs cosmosis --cov cosmosis --cov-report=xml --durations=0
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@v3
-      if: matrix.python-version == '3.9' && matrix.os == 'ubuntu-20.04'
+      if: matrix.python-version == '3.14' && matrix.os == 'ubuntu-latest'
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 

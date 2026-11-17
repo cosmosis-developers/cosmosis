@@ -1,6 +1,6 @@
 from cosmosis.runtime import FunctionModule
-from cosmosis.datablock import DataBlock
-from cosmosis.gaussian_likelihood import GaussianLikelihood, SingleValueGaussianLikelihood
+from cosmosis.datablock import DataBlock, SectionOptions
+from cosmosis.gaussian_likelihood import GaussianLikelihood, SingleValueGaussianLikelihood, WindowedGaussianLikelihood
 import numpy as np
 import os
 
@@ -37,6 +37,64 @@ def test_gaussian():
     assert block["data_vector", "lll_n"] == 3
 
     assert np.isclose(block["likelihoods", "lll_like"], -3*np.log(0.1)/2)
+
+
+def test_scalar_covariance_cholesky():
+    class MyLikelihood(GaussianLikelihood):
+        x_section = "aaa"
+        x_name = "a"
+        y_section = "bbb"
+        y_name = "b"
+        like_name = "lll"
+
+        def build_data(self):
+            return np.array([1.0]), np.array([2.0])
+
+        def build_covariance(self):
+            return np.asarray(0.25)
+
+    mod = MyLikelihood.as_module("my")
+    mod.setup({"my":{"include_norm":True}})
+
+    block = DataBlock()
+    block["aaa", "a"] = np.arange(5.)
+    block["bbb", "b"] = np.arange(5.) + 2.0
+    status = mod.execute(block)
+
+    assert status == 0
+    assert mod.data.cov.shape == (1, 1)
+    assert mod.data.inv_cov.shape == (1, 1)
+    assert mod.data.chol.shape == (1, 1)
+    assert np.isclose(block["data_vector", "lll_chi2"], 4.0)
+    assert np.isclose(block["data_vector", "lll_log_det"], np.log(0.25))
+    assert block["data_vector", "lll_n"] == 1
+
+
+def test_cholesky_chi2_matches_inverse_covariance():
+    class MyLikelihood(GaussianLikelihood):
+        x_section = "aaa"
+        x_name = "a"
+        y_section = "bbb"
+        y_name = "b"
+        like_name = "lll"
+
+        def build_data(self):
+            x_obs = np.array([1.0, 2.0])
+            y_obs = np.array([1.5, -0.5])
+            return x_obs, y_obs
+
+        def build_covariance(self):
+            return np.array([[2.0, 0.3], [0.3, 1.0]])
+
+    mod = MyLikelihood.as_module("my")
+    mod.setup({"my":{}})
+    d = np.array([0.25, -0.75])
+
+    chi2 = mod.data._compute_chi2(d)
+    expected = np.einsum("i,ij,j", d, mod.data.inv_cov, d)
+
+    assert np.isclose(chi2, expected)
+
 
 def test_single_gaussian():
 
@@ -75,7 +133,31 @@ def test_single_gaussian():
     assert np.isclose(block["likelihoods", "xxx_like"], -50.0 - np.log(0.1))
 
 
+def test_windowed_gaussian_uses_current_scipy_apis():
+    class MyWindowedLikelihood(WindowedGaussianLikelihood):
+        like_name = "windowed"
+
+        def build_data(self):
+            return np.array([0.0]), np.array([0.0])
+
+        def build_covariance(self):
+            return np.array([[1.0]])
+
+        def build_windows(self):
+            return [(np.array([0.0, 1.0]), np.array([1.0, 1.0]))]
+
+    options_block = DataBlock()
+    options_block["module_options", "kind"] = "linear"
+    likelihood = MyWindowedLikelihood(SectionOptions(options_block))
+    theory_x = np.array([0.0, 0.5, 1.0])
+    theory_y = theory_x**2
+
+    # Exact integral of the piecewise-linear interpolant over the window.
+    expected = 0.375
+    result = likelihood.generate_theory_points(theory_x, theory_y)
+
+    assert np.allclose(result, [expected])
+
+
 if __name__ == '__main__':
     test_gaussian()
-
-

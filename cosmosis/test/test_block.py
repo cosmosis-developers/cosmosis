@@ -23,6 +23,15 @@ def test_string_array():
     assert (strings == strings3).all()
     print(strings3)
 
+def test_string_array_logging():
+    block = DataBlock()
+    strings = "I am a mole and I live in a hole".split()
+    print(strings)
+    block.put_string_array_1d("my_section", "my_key", strings)
+    nlog = block.get_log_count()
+    for i in range(nlog):
+        print(block.get_log_entry(i))
+
 
 def test_string_array_getset():
     block = DataBlock()
@@ -148,6 +157,28 @@ def test_keys():
     for k in keys:
         assert k in b
 
+def check_blocks_equal(b1, b2):
+    keys1 = list(b1.keys())
+    keys2 = list(b2.keys())
+    assert sorted(keys1) == sorted(keys2)
+    for sec, key in keys1:
+        v1 = b1.get(sec, key)
+        v2 = b2.get(sec, key)
+        assert np.equal(v1, v2).all()
+
+def test_to_string():
+    b = DataBlock()
+    section='dogs'
+    b.put(section, 'x', [1.4,2.1,3.6])
+    b.put(section, "n", 14)
+    b.put(section, 's', 'my_string')
+    section='other'
+    b.put(section, 'a', 98)
+    b.put(section, "b", 1.4)
+    b.put_string(section, 's', 'my_string')
+    s = b.to_string()
+    b2 = DataBlock.from_string(s)
+    check_blocks_equal(b, b2)
 
 def test_wrong_array_type():
     puts = {
@@ -183,3 +214,75 @@ if __name__ == '__main__':
     # test_string_array()
     # test_string_array_save()
     test_wrong_array_type()
+
+
+def test_to_binary_file_round_trip():
+    """to_binary_file / from_binary_file round-trips all supported scalar types."""
+    b = DataBlock()
+    b['params', 'omega_m']  = 0.3
+    b['params', 'neff']     = 3
+    b['params', 'label']    = 'test_run'
+    b['params', 'flag']     = True
+    b['params', 'z']        = complex(1.5, -0.5)
+    b['data',   'x']        = np.array([1.0, 2.0, 3.0])
+    b['data',   'n']        = np.array([10, 20], dtype=np.int32)
+    b['data',   'tags']     = ['alpha', 'beta', 'gamma']
+
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        path = f.name
+    try:
+        b.to_binary_file(path)
+        assert os.path.getsize(path) > 0
+
+        b2 = DataBlock.from_binary_file(path)
+
+        assert b2['params', 'omega_m'] == 0.3
+        assert b2['params', 'neff'] == 3
+        assert b2['params', 'label'] == 'test_run'
+        assert b2['params', 'flag'] == True
+        assert b2['params', 'z'] == complex(1.5, -0.5)
+        assert (b2['data', 'x'] == np.array([1.0, 2.0, 3.0])).all()
+        assert (b2['data', 'n'] == np.array([10, 20], dtype=np.int32)).all()
+        assert list(b2['data', 'tags']) == ['alpha', 'beta', 'gamma']
+    finally:
+        os.remove(path)
+
+
+def test_to_binary_file_sections_preserved():
+    """All sections and their keys survive a round-trip."""
+    b = DataBlock()
+    b['section_a', 'x'] = 1.0
+    b['section_a', 'y'] = 2.0
+    b['section_b', 'z'] = 42
+
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        path = f.name
+    try:
+        b.to_binary_file(path)
+        b2 = DataBlock.from_binary_file(path)
+
+        assert set(b2.sections()) == {'section_a', 'section_b'}
+        assert b2['section_a', 'x'] == 1.0
+        assert b2['section_a', 'y'] == 2.0
+        assert b2['section_b', 'z'] == 42
+    finally:
+        os.remove(path)
+
+
+def test_from_binary_file_bad_path():
+    """from_binary_file raises IOError for a non-existent file."""
+    with tempfile.TemporaryDirectory() as d:
+        missing = os.path.join(d, 'missing.bin')
+        with pytest.raises(IOError):
+            DataBlock.from_binary_file(missing)
+
+
+def test_to_binary_file_bad_path():
+    """to_binary_file raises IOError when the directory does not exist."""
+    b = DataBlock()
+    b['params', 'x'] = 1.0
+    with tempfile.TemporaryDirectory() as d:
+        missing_dir = os.path.join(d, 'no_such_dir')
+        path = os.path.join(missing_dir, 'block.bin')
+        with pytest.raises(IOError):
+            b.to_binary_file(path)
