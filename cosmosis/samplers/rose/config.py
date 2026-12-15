@@ -179,6 +179,7 @@ class RoseConfigMixin:
                 self.save_output = SAVE_NONE
             elif save_output == "last":
                 mkdir(self.save_dir)
+                self.save_output = SAVE_MODEL
             elif save_output == "all":
                 # must be save_output == "all" or would have failed above
                 mkdir(self.save_dir)

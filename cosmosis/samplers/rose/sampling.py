@@ -404,7 +404,8 @@ class RoseSamplingMixin:
             logger.error("Autodiff gradient is None! Gradient computation may be broken.")
             return
 
-        grad_autodiff_np = grad_autodiff.numpy()
+        # tf.gather in the likelihood can make this an IndexedSlices
+        grad_autodiff_np = tf.convert_to_tensor(grad_autodiff).numpy()
 
         eps = 1e-5
         grad_finite_diff = np.zeros_like(test_params)
