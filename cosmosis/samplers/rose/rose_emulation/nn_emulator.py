@@ -28,10 +28,10 @@ from sklearn.decomposition import IncrementalPCA
 import scipy
 import scipy.stats
 
-from .amplitude_prefactor import BlockAmplitudePrefactor, parse_amplitude_prefactor
-from .bin_embedding import build_bin_pair_spec
-from .shared_trunk import build_shared_trunk_spec
-from .vector_blocks import iter_bin_pairs
+from .three_by_two.amplitude_prefactor import BlockAmplitudePrefactor, parse_amplitude_prefactor
+from .three_by_two.bin_embedding import build_bin_pair_spec
+from .three_by_two.shared_trunk import build_shared_trunk_spec
+from .three_by_two.vector_blocks import iter_bin_pairs
 from .utils import SIGNED_LOG_NORM_TRANSFORM_SCALE
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -1274,13 +1274,13 @@ class CosmoPowerNN(tf.keras.Model):
             self.alphas_ = [np.array(a) for a in weights["alphas"]]
             self.betas_ = [np.array(b) for b in weights["betas"]]
             if self.architecture_type == "EmbMLP":
-                from .bin_embedding import spec_from_state
+                from .three_by_two.bin_embedding import spec_from_state
 
                 self.E_ = np.array(weights["E"])
                 self.bin_pair_spec = spec_from_state(data["bin_pair_spec"])
                 self.embedding_dim = int(data["embedding_dim"])
         elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES and "weights" in data:
-            from .shared_trunk import spec_from_state as shared_trunk_spec_from_state
+            from .three_by_two.shared_trunk import spec_from_state as shared_trunk_spec_from_state
 
             weights = data["weights"].item()
             self.trunk_W_ = [np.array(w) for w in weights["trunk_W"]]

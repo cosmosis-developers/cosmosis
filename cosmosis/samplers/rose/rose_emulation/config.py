@@ -929,7 +929,7 @@ class RoseConfigMixin:
         * ``PCA`` / ``PCA_per_bin`` (reduced feature space; LINNA cov transform
           is not implemented for PCA coefficients)
         """
-        from .amplitude_prefactor import parse_amplitude_prefactor
+        from .three_by_two.amplitude_prefactor import parse_amplitude_prefactor
 
         ok_transforms = ("weighted_norm", "weighted_median_norm", "norm")
         pca_transforms = ("PCA", "PCA_per_bin")

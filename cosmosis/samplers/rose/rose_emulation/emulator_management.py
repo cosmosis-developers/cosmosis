@@ -15,8 +15,8 @@ import numpy as np
 
 
 from .utils import mkdir
-from .amplitude_prefactor import parse_amplitude_prefactor
-from .vector_blocks import (
+from .three_by_two.amplitude_prefactor import parse_amplitude_prefactor
+from .three_by_two.vector_blocks import (
     slice_vector_metadata,
     spectrum_mode_indices,
     spectrum_model_parameters,
@@ -147,7 +147,7 @@ class RoseEmulatorManagementMixin:
                 (being on disk) picked up by the MPI worker processes.
         """
         from .nn_emulator import NNEmulator
-        from .spectrum_emulator import CompositeSpectrumEmulator
+        from .three_by_two.spectrum_emulator import CompositeSpectrumEmulator
 
         if model_version is None:
             model_version = self.iterations + 1
@@ -349,7 +349,7 @@ class RoseEmulatorManagementMixin:
         iter_dir: str,
     ):
         """Train one NNEmulator per spectrum and wrap as a composite."""
-        from .spectrum_emulator import CompositeSpectrumEmulator
+        from .three_by_two.spectrum_emulator import CompositeSpectrumEmulator
 
         metadata_all = getattr(self, "fiducial_vector_metadata", None) or {}
         metadata = metadata_all.get(name)
@@ -543,7 +543,7 @@ class RoseEmulatorManagementMixin:
                   When set this overrides ``load_emu_filename`` and iterations.
         """
         from .nn_emulator import NNEmulator
-        from .spectrum_emulator import CompositeSpectrumEmulator
+        from .three_by_two.spectrum_emulator import CompositeSpectrumEmulator
 
         load_setting = self.load_emu_filename
         per_likelihood = path is None and isinstance(load_setting, dict)

@@ -15,7 +15,7 @@ from typing import Dict, Sequence, Union
 
 import numpy as np
 
-from .nn_emulator import NNEmulator
+from ..nn_emulator import NNEmulator
 
 logger = logging.getLogger(__name__)
 

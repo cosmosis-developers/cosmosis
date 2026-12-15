@@ -242,7 +242,7 @@ class RoseSamplingMixin:
         """
         import tensorflow as tf
         from .nn_emulator import NNEmulator
-        from .spectrum_emulator import CompositeSpectrumEmulator
+        from .three_by_two.spectrum_emulator import CompositeSpectrumEmulator
 
         if isinstance(self.emulator, dict):
             emulators = self.emulator
