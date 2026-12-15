@@ -18,14 +18,14 @@ from typing import Any
 
 from .. import ParallelSampler
 
-from .config import RoseConfigMixin, _parse_per_likelihood
-from .data_processing import RoseDataProcessingMixin
-import cosmosis.samplers.rose.data_processing as data_processing_module
-from .pipeline_setup import RosePipelineSetupMixin
-from .emulator_management import RoseEmulatorManagementMixin
-from .sampling import RoseSamplingMixin
-from .convergence import RoseConvergenceMixin
-import cosmosis.samplers.rose.utils as utils_module
+from .rose_emulation.config import RoseConfigMixin, _parse_per_likelihood
+from .rose_emulation.data_processing import RoseDataProcessingMixin
+import cosmosis.samplers.rose.rose_emulation.data_processing as data_processing_module
+from .rose_emulation.pipeline_setup import RosePipelineSetupMixin
+from .rose_emulation.emulator_management import RoseEmulatorManagementMixin
+from .rose_emulation.sampling import RoseSamplingMixin
+from .rose_emulation.convergence import RoseConvergenceMixin
+import cosmosis.samplers.rose.rose_emulation.utils as utils_module
 
 # Configure logging
 logger = logging.getLogger(__name__)

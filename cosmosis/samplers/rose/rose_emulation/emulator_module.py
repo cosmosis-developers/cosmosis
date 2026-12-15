@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from ...runtime import ClassModule
+from ....runtime import ClassModule
 
 
 class EmulatorModule(ClassModule):

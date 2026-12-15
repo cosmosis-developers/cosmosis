@@ -15,8 +15,8 @@ from typing import Any, Optional, Tuple
 import numpy as np
 
 from .utils import log_probability_function, SAVE_ALL, log_probability_function_nautilus, prior_transform
-import cosmosis.samplers.rose.utils as utils_module
-from ...runtime.prior import GaussianPrior, UniformPrior
+import cosmosis.samplers.rose.rose_emulation.utils as utils_module
+from ....runtime.prior import GaussianPrior, UniformPrior
 
 logger = logging.getLogger(__name__)
 
@@ -695,7 +695,7 @@ class RoseSamplingMixin:
         while the emcee pilot on the same emulator is ``post ~ +O(10)``).
         """
         import tensorflow as tf
-        from ...runtime.prior import (
+        from ....runtime.prior import (
             GaussianPrior,
             TruncatedGaussianPrior,
             UniformPrior,
@@ -1724,7 +1724,7 @@ class RoseSamplingMixin:
         across separate CosmoSIS likelihoods, never across spectra.
         """
         import tensorflow as tf
-        from ...runtime.prior import UniformPrior, GaussianPrior, TruncatedGaussianPrior
+        from ....runtime.prior import UniformPrior, GaussianPrior, TruncatedGaussianPrior
 
         if len(physical_params_tf.shape) > 1:
             physical_params_tf = tf.reshape(physical_params_tf, [-1])
