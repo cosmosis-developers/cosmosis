@@ -15,7 +15,6 @@ import numpy as np
 from ....runtime import LikelihoodPipeline
 from .emulator_module import EmulatorModule
 from .utils import task
-import cosmosis.samplers.rose.rose_emulation.utils as utils_module
 
 
 logger = logging.getLogger(__name__)
@@ -308,6 +307,5 @@ class RosePipelineSetupMixin:
             "nn_model": self.nn_model,
             "output_indices": self.emulator_output_indices,
         })
-        utils_module._sampler = self
 
     

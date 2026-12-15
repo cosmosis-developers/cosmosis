@@ -11,31 +11,9 @@ from timeit import default_timer
 
 import numpy as np
 
-from .utils import task, SAVE_ALL
+from .utils import task_wrapper, task, SAVE_ALL
 
 logger = logging.getLogger(__name__)
-
-# Global sampler reference for picklable task wrapper
-_sampler = None
-
-
-def _task_wrapper(p: np.ndarray) -> Any:
-    """Wrapper function for task that can be pickled for MPI.
-    
-    This function uses the global _sampler variable set by RoseSampler.config().
-    It's needed because lambda functions cannot be pickled for MPI communication.
-    
-    Args:
-        p: Parameter vector to evaluate
-        
-    Returns:
-        Result from task(p, _sampler)
-    """
-    global _sampler
-    if _sampler is None:
-        raise RuntimeError("Global sampler not set. This should be set in RoseSampler.config()")
-    return task(p, _sampler)
-
 
 class RoseDataProcessingMixin:
     """Mixin class providing data processing methods for RoseSampler."""
@@ -68,7 +46,7 @@ class RoseDataProcessingMixin:
         # Run pipeline for all samples
         start_time = default_timer()
         if self.pool:
-            sample_results = self.pool.map(_task_wrapper, sample)
+            sample_results = self.pool.map(task_wrapper, sample)
         else:
             sample_results = [task(p, self) for p in sample]
         
@@ -200,9 +178,9 @@ class RoseDataProcessingMixin:
         start_time = default_timer()
         sample_results_test = None
         if self.pool:
-            sample_results = self.pool.map(_task_wrapper, sample)
+            sample_results = self.pool.map(task_wrapper, sample)
             if collect_test:
-                sample_results_test = self.pool.map(_task_wrapper, sample_test)
+                sample_results_test = self.pool.map(task_wrapper, sample_test)
         else:
             sample_results = [task(p, self) for p in sample]
             if collect_test:

@@ -20,7 +20,31 @@ SAVE_NONE = 0   # Save nothing (not recommended)
 SAVE_MODEL = 1  # Save only final trained emulator
 SAVE_ALL = 2    # Save all training data, models, and diagnostics
 
+# The RoseSampler of this process. Pool workers can only be sent module-level
+# functions, so the functions below find the sampler here instead. Every
+# process, including MPI workers, registers its own sampler in
+# RoseSampler.config(). Other cosmosis samplers (emcee, nautilus, ...) use the
+# same approach with a global pipeline.
 _sampler = None
+
+
+def set_sampler(sampler: Any) -> None:
+    """Register the RoseSampler of this process (called from config())."""
+    global _sampler
+    _sampler = sampler
+
+
+def get_sampler(model_path: Any = None, ensure_emulator: bool = True) -> Any:
+    """Return the RoseSampler of this process.
+
+    If ``ensure_emulator`` is set, first make sure this process holds the
+    emulator stored at ``model_path`` (see :func:`_ensure_emulator`).
+    """
+    if _sampler is None:
+        raise RuntimeError("No RoseSampler registered; RoseSampler.config() should do this")
+    if ensure_emulator:
+        _ensure_emulator(_sampler, model_path)
+    return _sampler
 
 # Value for the signed log norm transform
 # optimised for 3x2pt with C_ell ~1e-11-1e-9
@@ -179,6 +203,12 @@ def task(p: np.ndarray, sampler: Any, return_all: bool = False) -> Optional[Unio
         return r.like, data_vectors_theory, r.prior, r.post
 
 
+def task_wrapper(p: np.ndarray) -> Any:
+    """Run :func:`task` on the full pipeline; a module-level function so that
+    it can be sent to pool workers."""
+    return task(p, get_sampler(ensure_emulator=False))
+
+
 def log_probability_function(u: np.ndarray, tempering: float, model_path: Optional[str] = None):
     """Log probability function using emulated pipeline.
     
@@ -194,12 +224,7 @@ def log_probability_function(u: np.ndarray, tempering: float, model_path: Option
         Tuple of (tempered_posterior, (prior, extra_parameters))
         Returns (-inf, (-inf, [nan, ...])) if parameters are outside prior bounds
     """
-    global _sampler
-    if _sampler is None:
-        raise RuntimeError("Global sampler not set. This should be set in RoseSampler.config()")
-    # Make sure this process has the same (current) emulator as the master.
-    _ensure_emulator(_sampler, model_path)
-    sampler = _sampler
+    sampler = get_sampler(model_path)
     try:
         # Transform from unit hypercube to physical parameter space
         p = sampler.pipeline.denormalize_vector_from_prior(u)
@@ -211,12 +236,7 @@ def log_probability_function(u: np.ndarray, tempering: float, model_path: Option
     return tempering * r.post, (r.prior, r.extra)
 
 def log_probability_function_nautilus(p, model_path=None):
-    global _sampler
-    if _sampler is None:
-        raise RuntimeError("Global sampler not set. This should be set in RoseSampler.config()")
-    # Make sure this process has the same (current) emulator as the master.
-    _ensure_emulator(_sampler, model_path)
-    sampler = _sampler
+    sampler = get_sampler(model_path)
     r = sampler.emu_pipeline.run_results(p)
     log_prob, blobs =  r.post, (r.prior, r.extra)
     # Flatten blobs to match cosmosis nautilus format
@@ -245,22 +265,10 @@ def nuts_chain_worker(task: dict) -> dict:
     emulator from disk via :func:`_ensure_emulator`, matching the emcee path.
     ``task`` must be a plain dict of numpy / Python scalars (picklable).
     """
-    global _sampler
-    if _sampler is None:
-        raise RuntimeError(
-            "Global sampler not set. This should be set in RoseSampler.config()"
-        )
-    model_path = task.get("model_path")
-    _ensure_emulator(_sampler, model_path)
-    return _sampler._execute_one_nuts_chain(task)
+    return get_sampler(task.get("model_path"))._execute_one_nuts_chain(task)
 
 
 def prior_transform(p, model_path=None):
-    global _sampler
-    if _sampler is None:
-        raise RuntimeError("Global sampler not set. This should be set in RoseSampler.config()")
-    # Make sure this process has the same (current) emulator as the master.
-    _ensure_emulator(_sampler, model_path)
-    sampler = _sampler
+    sampler = get_sampler(model_path)
     return sampler.pipeline.denormalize_vector_from_prior(p)
 

@@ -16,7 +16,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .utils import log_probability_function, SAVE_ALL, log_probability_function_nautilus, prior_transform
-import cosmosis.samplers.rose.rose_emulation.utils as utils_module
+from . import utils as utils_module
 from ....runtime.prior import GaussianPrior, UniformPrior
 
 logger = logging.getLogger(__name__)
@@ -49,8 +49,6 @@ class RoseSamplingMixin:
         if self.emu_pipeline is None:
             logger.warning("emu_pipeline is None, setting it up now (this should happen in execute())")
             self.compute_fiducial_setup_emu_pipeline()
-            # Update global sampler reference after setup
-            utils_module._sampler = self
         
         # Use module-level function (can be pickled for MPI) and pass tempering
         # plus the current emulator model path via args. emcee will call:
@@ -125,8 +123,6 @@ class RoseSamplingMixin:
         if self.emu_pipeline is None:
             logger.warning("emu_pipeline is None, setting it up now (this should happen in execute())")
             self.compute_fiducial_setup_emu_pipeline()
-            # Update global sampler reference after setup
-            utils_module._sampler = self
         
         # # Set up resume filepath if available
         try:
@@ -1086,8 +1082,6 @@ class RoseSamplingMixin:
         if self.emu_pipeline is None:
             logger.warning("emu_pipeline is None, setting it up now (this should happen in execute())")
             self.compute_fiducial_setup_emu_pipeline()
-            # Update global sampler reference after setup
-            utils_module._sampler = self
         
         logger.info(
             f"Starting NUTS sampling with step_size={self.nuts_step_size}, "
@@ -1301,7 +1295,6 @@ class RoseSamplingMixin:
 
         if self.emu_pipeline is None:
             self.compute_fiducial_setup_emu_pipeline()
-            utils_module._sampler = self
 
         if not self.emulator:
             raise RuntimeError(

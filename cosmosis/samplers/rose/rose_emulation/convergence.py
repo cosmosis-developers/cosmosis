@@ -1079,7 +1079,7 @@ class RoseConvergenceMixin:
 
     def _add_training_points(self, n_points: int) -> int:
         """Draw, evaluate, and append ``n_points`` new training points from tempered HPD."""
-        from .data_processing import _task_wrapper
+        from .utils import task_wrapper
         from .utils import task
 
         sample, unit_sample = self._sample_hpd_stratified_volume_lh(
@@ -1090,7 +1090,7 @@ class RoseConvergenceMixin:
         )
 
         if self.pool:
-            results = self.pool.map(_task_wrapper, sample)
+            results = self.pool.map(task_wrapper, sample)
         else:
             results = [task(p, self) for p in sample]
 

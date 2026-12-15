@@ -19,12 +19,11 @@ from .. import ParallelSampler
 
 from .rose_emulation.config import RoseConfigMixin, _parse_per_likelihood
 from .rose_emulation.data_processing import RoseDataProcessingMixin
-import cosmosis.samplers.rose.rose_emulation.data_processing as data_processing_module
 from .rose_emulation.pipeline_setup import RosePipelineSetupMixin
 from .rose_emulation.emulator_management import RoseEmulatorManagementMixin
 from .rose_emulation.sampling import RoseSamplingMixin
 from .rose_emulation.convergence import RoseConvergenceMixin
-import cosmosis.samplers.rose.rose_emulation.utils as utils_module
+from .rose_emulation import utils as utils_module
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -131,9 +130,8 @@ class RoseSampler(
         # Configure advanced options
         self._configure_advanced_options()
         
-        # Set global sampler reference for picklable task wrapper
-        data_processing_module._sampler = self
-        utils_module._sampler = self
+        # Let the module-level functions sent to pool workers find this sampler
+        utils_module.set_sampler(self)
         
         logger.info(f"RoseSampler configured with {self.ndim} parameters, "
                    f"{self.max_iterations} iterations, initial training size {self.initial_size}")
