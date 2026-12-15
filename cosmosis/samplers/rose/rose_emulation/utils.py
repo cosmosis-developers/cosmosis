@@ -8,7 +8,7 @@ the ROSE sampler implementation.
 import os
 import errno
 import logging
-from typing import Optional, Tuple, Union, List, Any
+from typing import Optional, Tuple, Union, Any
 
 import numpy as np
 
@@ -179,7 +179,6 @@ def task(p: np.ndarray, sampler: Any, return_all: bool = False) -> Optional[Unio
         return r.like, data_vectors_theory, r.prior, r.post
 
 
-#def log_probability_function(u: np.ndarray, sampler: Any, tempering: float) -> Tuple[float, Tuple[float, List[float]]]:
 def log_probability_function(u: np.ndarray, tempering: float, model_path: Optional[str] = None):
     """Log probability function using emulated pipeline.
     
@@ -210,7 +209,6 @@ def log_probability_function(u: np.ndarray, tempering: float, model_path: Option
     # Run emulated pipeline
     r = sampler.emu_pipeline.run_results(p)
     return tempering * r.post, (r.prior, r.extra)
-    #return tempering * r.like, (r.prior, r.extra)
 
 def log_probability_function_nautilus(p, model_path=None):
     global _sampler

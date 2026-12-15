@@ -277,9 +277,6 @@ class RoseConfigMixin:
         # How many leading ``points_per_iteration`` slices may be pruned
         # (1 = initial only, 2 = initial + first iteration, …).
         self.outlier_prune_n_early = self.read_ini("outlier_prune_n_early", int, 2)
-        # Legacy knob (emulated-chain HPD box). Ignored by the chi2 prune;
-        # kept so old inis still parse.
-        self.outlier_nsigma = self.read_ini("outlier_nsigma", float, 3.0)
         # Final-stage convergence (opt-in via kl_convergence = T).
         # The held-out test set is NEVER folded into training. After the last
         # tempered train, ROSE scores Δχ² on that holdout and stops when
@@ -436,14 +433,6 @@ class RoseConfigMixin:
             )
         if self.outlier_prune_n_early < 1:
             raise ValueError("outlier_prune_n_early must be >= 1")
-        if self.outlier_nsigma <= 0:
-            raise ValueError("outlier_nsigma must be > 0")
-        if self.remove_outliers and self.outlier_nsigma != 3.0:
-            logger.warning(
-                "outlier_nsigma is deprecated and ignored; remove_outliers now "
-                "uses true pipeline chi2 (outlier_chi2_factor / "
-                "outlier_prune_n_early)."
-            )
         if self.kl_threshold <= 0:
             raise ValueError("kl_threshold must be > 0")
         if self.kl_max_retrain < 0:

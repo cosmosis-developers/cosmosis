@@ -10,7 +10,7 @@ import logging
 import os
 from functools import partial
 from timeit import default_timer
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 import numpy as np
 
@@ -77,8 +77,6 @@ class RoseSamplingMixin:
         logger.info(f"Starting MCMC with {len(start_pos)} walkers")
         # Run MCMC
         start_time = default_timer()
-        #emcee_sampler.run_mcmc(start_pos, self.emcee_samples, progress=True)
-        #end_time = default_timer()
 
 
         # Track how the average autocorrelation time estimate changes

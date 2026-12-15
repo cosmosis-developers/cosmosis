@@ -861,27 +861,6 @@ class RoseConvergenceMixin:
         kl_g_sel, kl_k_sel, _ = _one(self._kl_selected_param_indices())
         return kl_g_all, kl_k_all, kl_g_sel, kl_k_sel, ess
 
-    def _jeffreys_kl_between_chains(
-        self,
-        chain_a: np.ndarray,
-        chain_b: np.ndarray,
-        param_indices: Sequence[int],
-    ) -> float:
-        """Symmetrized Gaussian KL between two equal-weight MCMC chains."""
-        idx = np.asarray(param_indices, dtype=int)
-        a = np.asarray(chain_a, dtype=float)[:, idx]
-        b = np.asarray(chain_b, dtype=float)[:, idx]
-        if len(a) < idx.size + 2 or len(b) < idx.size + 2:
-            return float("nan")
-        mean_a, cov_a = a.mean(axis=0), np.cov(a.T, ddof=1)
-        mean_b, cov_b = b.mean(axis=0), np.cov(b.T, ddof=1)
-        cov_a = np.atleast_2d(cov_a) + np.eye(len(idx)) * 1e-12
-        cov_b = np.atleast_2d(cov_b) + np.eye(len(idx)) * 1e-12
-        return 0.5 * (
-            _gaussian_kl(mean_a, cov_a, mean_b, cov_b)
-            + _gaussian_kl(mean_b, cov_b, mean_a, cov_a)
-        )
-
     # ------------------------------------------------------------------
     # Per-iteration KL divergence between consecutive MCMC chains
     # ------------------------------------------------------------------
@@ -1085,36 +1064,6 @@ class RoseConvergenceMixin:
             f"(ndim={len(self.pipeline.varied_params)}, keep={len(idx)})"
         )
 
-    def _kl_reference_samples(self):
-        """Return (theta, logq) reference samples for importance reweighting."""
-        chain = getattr(self, "chain", None)
-        if chain is None or len(chain) < 2:
-            return None, None
-        chain = np.asarray(chain)
-
-        logpost = getattr(self, "chain_logpost", None)
-        if logpost is None or len(logpost) != len(chain):
-            logger.warning(
-                "chain_logpost unavailable; assuming a uniform sampling density "
-                "for the KL importance weights (results may be less accurate)."
-            )
-            logpost = np.zeros(len(chain))
-            tempering_prev = 1.0
-        else:
-            logpost = np.asarray(logpost, dtype=float)
-            prev_idx = max(0, self.iterations - 1)
-            try:
-                tempering_prev = float(self.tempering[prev_idx])
-            except (IndexError, TypeError):
-                tempering_prev = 1.0
-
-        n = len(chain)
-        n_sub = min(int(self.kl_n_samples), n)
-        idx = np.random.choice(n, size=n_sub, replace=False)
-        theta = chain[idx]
-        logq = tempering_prev * logpost[idx]
-        return theta, logq
-
     def _emulated_log_posterior(self, theta: np.ndarray) -> np.ndarray:
         """Emulated (untempered) log-posterior at each row of ``theta``."""
         if self.emu_pipeline is None:
@@ -1127,29 +1076,6 @@ class RoseConvergenceMixin:
             except Exception:  # pragma: no cover - defensive
                 pass
         return logp
-
-    def _append_test_points_to_training(self) -> int:
-        """Append the already-evaluated test points to the training arrays.
-
-        Kept for optional manual use; the final-stage convergence loop no longer
-        folds the held-out test set into training.
-        """
-        n_added = len(self.sample_test)
-        if n_added == 0:
-            return 0
-        self.sample = np.vstack([self.sample, self.sample_test])
-        self.unit_sample = np.vstack([self.unit_sample, self.unit_sample_test])
-        for name in self.sample_data_vectors:
-            self.sample_data_vectors[name] = np.vstack(
-                [self.sample_data_vectors[name], self.sample_data_vectors_test[name]]
-            )
-        self.sample_likes = np.concatenate([self.sample_likes, self.sample_likes_test])
-        self.sample_priors = np.concatenate([self.sample_priors, self.sample_priors_test])
-        self.sample_posts = np.concatenate([self.sample_posts, self.sample_posts_test])
-        self.points_per_iteration = np.concatenate(
-            [self.points_per_iteration, np.array([n_added])]
-        )
-        return n_added
 
     def _add_training_points(self, n_points: int) -> int:
         """Draw, evaluate, and append ``n_points`` new training points from tempered HPD."""
@@ -1386,11 +1312,6 @@ def _knn_distances(query: np.ndarray, reference: np.ndarray, k: int,
     if dist.ndim == 1:
         dist = dist[:, None]
     return dist[:, -1]
-    # # Brute-force fallback (O(n*m)) when scipy is unavailable.
-    # diff = query[:, None, :] - reference[None, :, :]
-    # dmat = np.sqrt(np.sum(diff * diff, axis=2))
-    # dmat.sort(axis=1)
-    # return dmat[:, n_needed - 1]
 
 
 def _knn_kl_divergence(x: np.ndarray, y: np.ndarray, k: int = 1) -> float:

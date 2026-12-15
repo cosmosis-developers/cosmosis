@@ -489,19 +489,6 @@ class RoseDataProcessingMixin:
         z = directions * r[:, None]
         return np.asarray(mu, dtype=float) + z @ np.asarray(chol, dtype=float).T
 
-    def _select_non_overlapping_indices(self, chain_length: int, 
-                                      excluded_indices: np.ndarray, 
-                                      n_select: int) -> np.ndarray:
-        """Select indices that don't overlap with excluded set."""
-        available_indices = np.setdiff1d(np.arange(chain_length), excluded_indices)
-        
-        if len(available_indices) < n_select:
-            logger.warning(f"Only {len(available_indices)} non-overlapping indices available, "
-                          f"requested {n_select}")
-            n_select = len(available_indices)
-        
-        return np.random.choice(available_indices, size=n_select, replace=False)
-
     def _credible_region_indices(self, fraction: float = None) -> np.ndarray:
         """Indices of chain points in the tempered HPD credible region.
 
@@ -541,93 +528,10 @@ class RoseDataProcessingMixin:
         n_region = max(1, int(np.ceil(float(fraction) * n_finite)))
         return order[:n_region]
 
-    def _select_homogeneous_indices(
-        self, region_indices: np.ndarray, n_select: int
-    ) -> np.ndarray:
-        """Legacy farthest-point subset of ``region_indices`` (unit cube).
-
-        Prefer ``_sample_hpd_stratified_volume_lh`` for new training/test fills.
-        Kept for callers that still need chain indices.
-        """
-        region_indices = np.asarray(region_indices)
-        n_region = len(region_indices)
-        if n_region == 0:
-            raise RuntimeError("Cannot select homogeneous points from an empty region")
-
-        if n_region < n_select:
-            logger.warning(
-                f"Credible region has only {n_region} points, fewer than "
-                f"requested {n_select}; sampling with replacement after "
-                "taking the full region."
-            )
-            extra = np.random.choice(
-                region_indices, size=n_select - n_region, replace=True
-            )
-            return np.concatenate([region_indices, extra])
-
-        if n_region == n_select:
-            return region_indices.copy()
-
-        coords = np.asarray(self.unit_chain[region_indices], dtype=float)
-        # Seed with the point closest to the region's centroid so the first
-        # pick is central and stable across minor chain reorderings.
-        centroid = coords.mean(axis=0)
-        first = int(np.argmin(np.sum((coords - centroid) ** 2, axis=1)))
-        selected_local = [first]
-        min_sqdist = np.sum((coords - coords[first]) ** 2, axis=1)
-        min_sqdist[first] = -np.inf
-
-        for _ in range(1, n_select):
-            nxt = int(np.argmax(min_sqdist))
-            selected_local.append(nxt)
-            d_new = np.sum((coords - coords[nxt]) ** 2, axis=1)
-            min_sqdist = np.minimum(min_sqdist, d_new)
-            min_sqdist[nxt] = -np.inf
-
-        return region_indices[np.asarray(selected_local, dtype=int)]
-
-    def _select_credible_region_indices(
-        self, n_select: int, homogeneous: bool = False
-    ) -> np.ndarray:
-        """Select chain indices inside the tempered HPD credible region.
-
-        The MCMC chain is ranked by posterior and the highest-posterior
-        fraction (``test_credible_fraction``, default 0.95) is taken as the
-        tempered HPD credible region. For an equal-weight MCMC sample, keeping
-        the top 68% / 95% of points by posterior density is the 1-sigma /
-        2-sigma HPD region in any dimension.
-
-        Args:
-            n_select: Number of points to draw from the credible region.
-            homogeneous: If True, use legacy farthest-point sampling on chain
-                indices. Prefer ``_sample_hpd_stratified_volume_lh`` for
-                volume-uniform stratified HPD fills. If False, draw uniformly
-                at random from the region.
-
-        Returns:
-            Array of indices into ``self.chain`` / ``self.unit_chain``.
-        """
-        region_indices = self._credible_region_indices()
-
-        if homogeneous:
-            return self._select_homogeneous_indices(region_indices, n_select)
-
-        replace = len(region_indices) < n_select
-        if replace:
-            logger.warning(
-                f"Credible region has only {len(region_indices)} points, fewer "
-                f"than requested {n_select}; sampling with replacement."
-            )
-        return np.random.choice(region_indices, size=n_select, replace=replace)
-
     def _update_training_set(self, sample_results: List, sample: np.ndarray, 
                            unit_sample: np.ndarray) -> None:
         """Update training set with new samples."""
         valid_results = [s for s in sample_results if s is not None]
-        
-        #if not valid_results:
-        #    logger.warning("No valid results in training sample update")
-        #    return
         
         # For the case of rejected points due to additional priors, for instance, w0+wa<0
         if len(valid_results) < 0.8*self.resample_size:
@@ -870,11 +774,6 @@ class RoseDataProcessingMixin:
             entries["pruned/outlier_prune_n_early"] = np.asarray(
                 pruned["outlier_prune_n_early"]
             )
-        # Legacy keys from the old HPD-box prune (harmless if absent).
-        if "outlier_nsigma" in pruned:
-            entries["pruned/outlier_nsigma"] = np.asarray(pruned["outlier_nsigma"])
-        if "mahalanobis_d" in pruned:
-            entries["pruned/mahalanobis_d"] = pruned["mahalanobis_d"]
         if "points_per_iteration_before_prune" in pruned:
             entries["points_per_iteration_before_prune"] = pruned[
                 "points_per_iteration_before_prune"

@@ -27,7 +27,7 @@ in the residual when As and Ωm both vary.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -489,69 +489,3 @@ class BlockAmplitudePrefactor:
 
         return tf.maximum(A, _AMP_FLOOR)
 
-    def factors_tf_batch(self, physical_params_tf, param_index: Dict[str, int], dtype):
-        """TensorFlow amplitudes of shape ``(batch, n_modes)``.
-
-        Args:
-            physical_params_tf: Physical parameters, shape ``(batch, n_params)``.
-            param_index: Map from parameter name to column index.
-            dtype: TensorFlow dtype.
-        """
-        import tensorflow as tf
-
-        def _get(key: str):
-            return physical_params_tf[:, param_index[key]]
-
-        if self.amp_family == "s8":
-            if self.s8_key is not None:
-                s8 = _get(self.s8_key)
-                s8_sq = s8 * s8
-                if self.sigma8_key is not None:
-                    s8p = _get(self.sigma8_key)
-                    sigma8_sq = s8p * s8p
-                else:
-                    om = _get(self.omega_m_key)
-                    sigma8_sq = s8_sq / tf.maximum(om / 0.3, _AMP_FLOOR)
-            else:
-                s8p = _get(self.sigma8_key)
-                sigma8_sq = s8p * s8p
-                om = _get(self.omega_m_key)
-                s8_sq = sigma8_sq * (om / 0.3)
-        else:
-            log_as = _get(self.log_as_key)
-            As_1e9 = (tf.exp(log_as) * 1e-10) / 1e-9
-            if self.omega_m_key:
-                om = _get(self.omega_m_key)
-            else:
-                om = tf.ones_like(log_as)
-            s8_sq = As_1e9 * (om / 0.3)
-            sigma8_sq = As_1e9
-
-        batch = tf.shape(physical_params_tf)[0]
-        A = tf.ones([batch, self.n_modes], dtype=dtype)
-
-        if np.any(self.wl_mask):
-            mask = tf.constant(self.wl_mask, dtype=dtype)[None, :]
-            A = A * (1.0 - mask) + mask * s8_sq[:, None]
-
-        if np.any(self.xc_mask):
-            xc_matter = s8_sq if self.amp_family == "s8" else sigma8_sq
-            for b, key in self.bias_keys.items():
-                sel = self.xc_mask & (self.bin1 == b)
-                if not np.any(sel):
-                    continue
-                mask = tf.constant(sel, dtype=dtype)[None, :]
-                amp = (_get(key) * xc_matter)[:, None]
-                A = A * (1.0 - mask) + mask * amp
-
-        if np.any(self.gc_mask):
-            for i, key_i in self.bias_keys.items():
-                for j, key_j in self.bias_keys.items():
-                    sel = self.gc_mask & (self.bin1 == i) & (self.bin2 == j)
-                    if not np.any(sel):
-                        continue
-                    mask = tf.constant(sel, dtype=dtype)[None, :]
-                    amp = (_get(key_i) * _get(key_j) * sigma8_sq)[:, None]
-                    A = A * (1.0 - mask) + mask * amp
-
-        return tf.maximum(A, _AMP_FLOOR)

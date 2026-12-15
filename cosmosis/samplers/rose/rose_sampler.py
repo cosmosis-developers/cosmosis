@@ -14,7 +14,6 @@ License: BSD 2-Clause
 import logging
 import os
 import time
-from typing import Any
 
 from .. import ParallelSampler
 
