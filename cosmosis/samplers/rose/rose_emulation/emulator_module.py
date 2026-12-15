@@ -2,9 +2,8 @@
 Emulator module for CosmoSIS pipeline integration.
 
 This module provides a CosmoSIS module class that replaces pipeline calculations
-with emulator predictions. One independent emulator is applied per likelihood;
-outputs are written both as per-likelihood block entries and as a concatenated
-vector for consumers that still expect the flat layout.
+with emulator predictions. One independent emulator is applied per likelihood,
+and each one's output is written to the block separately.
 """
 
 from typing import Any, Dict, List, Optional
@@ -51,22 +50,9 @@ class EmulatorModule(ClassModule):
             n: None for n in self.likelihood_names
         }
 
-    def set_emulator(self, emu: Any) -> None:
-        """Set the trained emulator(s).
-
-        Accepts either a dict ``{likelihood_name: emulator}`` or a single
-        emulator (backwards-compatible path used only when exactly one
-        likelihood is registered).
-        """
-        if isinstance(emu, dict):
-            self.emulators = emu
-        else:
-            if len(self.likelihood_names) != 1:
-                raise ValueError(
-                    "Single emulator provided but multiple likelihoods configured; "
-                    "pass a dict {likelihood_name: emulator} instead."
-                )
-            self.emulators = {self.likelihood_names[0]: emu}
+    def set_emulator(self, emulators: Dict[str, Any]) -> None:
+        """Set the trained emulators, as a dict ``{likelihood_name: emulator}``."""
+        self.emulators = emulators
 
     def execute(self, block: Any) -> int:
         """Execute per-likelihood emulator predictions and populate data block."""
@@ -88,13 +74,8 @@ class EmulatorModule(ClassModule):
             predictions[name] = pred
 
         if not self.outputs:
-            # Full-data-vector mode: write per-likelihood slices so the patched
-            # likelihood modules can pick the right one, and also write the
-            # concatenated vector for any legacy consumers.
-            concatenated = np.concatenate(
-                [predictions[n] for n in self.likelihood_names]
-            )
-            block["data_vector", "theory_emulated"] = concatenated
+            # Full-data-vector mode: write one vector per likelihood for the
+            # patched likelihood modules to read.
             for name, pred in predictions.items():
                 block["data_vector", f"{name}_theory_emulated"] = pred
         else:

@@ -75,30 +75,82 @@ class RosePipelineSetupMixin:
 
         return metadata
     
-    def inject_emulator_into_likemodule(self, module: Any) -> None:
-        """Inject emulator into likelihood module by monkey-patching.
-        
-        This method modifies the likelihood module to use emulator predictions
-        instead of extracting theory points from the pipeline. When multiple
-        independent emulators are trained (one per likelihood), the patched
-        ``extract_theory_points`` looks up the per-likelihood slice stored in
-        the block by :class:`EmulatorModule`.
-        
+    def inject_emulator_into_likemodule(self, module: Any, like_name: str) -> None:
+        """Make a likelihood module read its theory vector from the emulator.
+
+        The module's ``extract_theory_points`` is replaced so that it returns
+        ``data_vector/{like_name}_theory_emulated``, which
+        :class:`EmulatorModule` writes. This only works for likelihoods built
+        as classes with an ``extract_theory_points`` method, such as
+        ``GaussianLikelihood`` subclasses.
+
         Args:
             module: Likelihood module to modify
+            like_name: Name of the likelihood this module computes
         """
         original_setup = module.setup_function
+        key = f"{like_name}_theory_emulated"
 
         def setup_wrapper(config):
             instance = original_setup(config)
+            if not hasattr(instance, "extract_theory_points"):
+                raise ValueError(
+                    f"ROSE cannot emulate the full pipeline for module "
+                    f"'{module.name}': it has no extract_theory_points method. "
+                    "Set last_emulated_module and keys instead."
+                )
             def emulated_extract_theory_points(self, block):
-                like_name = getattr(self, "like_name", None)
-                if like_name and block.has_value("data_vector", f"{like_name}_theory_emulated"):
-                    return block["data_vector", f"{like_name}_theory_emulated"]
-                return block["data_vector", "theory_emulated"]
+                return block["data_vector", key]
             instance.extract_theory_points = types.MethodType(emulated_extract_theory_points, instance)
             return instance
         module.setup_function = setup_wrapper
+
+    def _find_likelihood_modules(self, block: Any) -> list:
+        """Find the module that computed each likelihood in the fiducial run.
+
+        Uses the block's access log to see which module wrote each
+        ``data_vector/{name}_theory`` value.
+
+        Returns:
+            List of (module, likelihood_name) pairs, in pipeline order.
+        """
+        writer = {}
+        current_module = None
+        for i in range(block.get_log_count()):
+            action, section, name, _ = block.get_log_entry(i)
+            if action == "MODULE-START":
+                current_module = section
+            elif (
+                action in ("WRITE-OK", "REPLACE-OK")
+                and section.lower() == "data_vector"
+                and name.lower().endswith("_theory")
+            ):
+                writer[name.lower()[: -len("_theory")]] = current_module
+
+        names_by_module = {}
+        for like_name in self.likelihood_names:
+            module_name = writer.get(like_name.lower())
+            if module_name is None:
+                raise ValueError(
+                    f"Could not find which pipeline module computed likelihood "
+                    f"'{like_name}', so ROSE cannot emulate the full pipeline. "
+                    "Set last_emulated_module and keys instead."
+                )
+            names_by_module.setdefault(module_name, []).append(like_name)
+
+        pairs = []
+        for module in self.pipeline.modules:
+            names = names_by_module.get(module.name)
+            if not names:
+                continue
+            if len(names) > 1:
+                raise ValueError(
+                    f"Module '{module.name}' computes several likelihoods "
+                    f"({names}); ROSE full-pipeline emulation needs one "
+                    "likelihood per module."
+                )
+            pairs.append((module, names[0]))
+        return pairs
 
     def compute_fiducial_setup_emu_pipeline(self) -> None:
         """Compute fiducial data vector and set up emulated pipeline.
@@ -183,17 +235,14 @@ class RosePipelineSetupMixin:
             # remaining pipeline modules (including likelihoods) untouched.
             emu_modules.insert(0, emu_module)
         else:
-            # Full pipeline emulation: the emulator must supply the theory
-            # vector that each likelihood module would normally extract from
-            # the block. We copy + patch the trailing N modules, one per
-            # likelihood, so each consumes its own per-likelihood emulated
-            # slice written by :class:`EmulatorModule`.
-            n_like = max(1, len(self.likelihood_names))
-            trailing = self.pipeline.modules[-n_like:]
+            # Full pipeline emulation: the emulator supplies the theory
+            # vector that each likelihood module would normally compute.
+            # We copy each likelihood module and patch the copy so that it
+            # reads its own emulated vector written by :class:`EmulatorModule`.
             patched = []
-            for m in trailing:
-                m_copy = copy.copy(m)
-                self.inject_emulator_into_likemodule(m_copy)
+            for module, like_name in self._find_likelihood_modules(block):
+                m_copy = copy.copy(module)
+                self.inject_emulator_into_likemodule(m_copy, like_name)
                 patched.append(m_copy)
             emu_modules = [emu_module, *patched]
 
@@ -248,9 +297,8 @@ class RosePipelineSetupMixin:
         
         # Configure emulator module. We pass the canonical ordered list of
         # likelihood names and the per-likelihood sizes so the module can
-        # iterate emulators in a stable order and write per-likelihood slices
-        # (`data_vector/{name}_theory_emulated`) plus a concatenated fallback
-        # (`data_vector/theory_emulated`).
+        # iterate emulators in a stable order and write per-likelihood vectors
+        # (`data_vector/{name}_theory_emulated`).
         self.emu_module.data.set_emulator_info({
             "fixed_inputs": self.fixed_inputs,
             "pipeline": self.pipeline,
