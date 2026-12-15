@@ -8,6 +8,7 @@ chains.
 
 import logging
 import os
+import shutil
 from functools import partial
 from timeit import default_timer
 from typing import Any, Optional
@@ -1848,6 +1849,22 @@ class RoseSamplingMixin:
         self._finalize_chain_output_file(tempering, logp, nautilus_weights=False)
         logger.info(f"Generated {len(self.chain)} NUTS samples")
 
+    def _archive_and_reset_chain_file(self, suffix: str) -> None:
+        """Copy the chain written so far to ``<output base><suffix><ext>``,
+        then rewind the main output file so the next chain replaces it.
+
+        Output formats without a file on disk (e.g. in-memory) are just reset.
+        """
+        out = self.output
+        base = getattr(out, "filename_base", None)
+        if base is not None:
+            out.flush()
+            main_file = base + out.FILE_EXTENSION
+            # The text output writes nothing until the first sample arrives
+            if os.path.exists(main_file) and os.path.getsize(main_file) > 0:
+                shutil.copyfile(main_file, base + suffix + out.FILE_EXTENSION)
+        out.reset_to_chain_start()
+
     def _begin_chain_output_file(self) -> None:
         """Archive/reset the CosmoSIS output file before writing a new chain.
 
@@ -1868,7 +1885,7 @@ class RoseSamplingMixin:
                     f"_tempering_{self.tempering[self.iterations - 1]}"
                     f"_iteration_{self.iterations}"
                 )
-                self.output.save_and_reset_to_chain_start(tsuffix)
+                self._archive_and_reset_chain_file(tsuffix)
                 self._tempered_chain_archived = True
             else:
                 self.output.reset_to_chain_start()
@@ -1879,7 +1896,7 @@ class RoseSamplingMixin:
                 f"_tempering_{self.tempering[self.iterations - 1]}"
                 f"_iteration_{self.iterations}"
             )
-            self.output.save_and_reset_to_chain_start(tsuffix)
+            self._archive_and_reset_chain_file(tsuffix)
             self._tempered_chain_archived = True
         else:
             self.output.reset_to_chain_start()
@@ -1896,7 +1913,7 @@ class RoseSamplingMixin:
         if not suffix:
             return
         # Rename the just-written main file to ..._from_emumodel_N.txt
-        self.output.save_and_reset_to_chain_start(suffix)
+        self._archive_and_reset_chain_file(suffix)
         logger.info("Saved chain to output file with suffix %s", suffix)
         # Keep the same samples in the main chain file as the latest posterior.
         self.output.reset_to_chain_start()
