@@ -54,6 +54,20 @@ SIGNED_LOG_NORM_TRANSFORM_SCALE = 1e-7  #1e-10
 _UNSET_EMU_PATH = object()
 
 
+def parse_bool_flag(raw: Any, option_name: str) -> bool:
+    """Parse a T/F style ini value (global or one likelihood's) to a bool."""
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("", "none", "f", "false", "0", "off", "no"):
+        return False
+    if s in ("t", "true", "1", "on", "yes", "3x2pt", "s8_3x2pt"):
+        return True
+    raise ValueError(f"Unknown {option_name} value '{raw}'. Use T or F.")
+
+
 def _ensure_emulator(sampler: Any, model_path: Optional[str]) -> None:
     """Make sure this process has the emulator the master is currently using.
 

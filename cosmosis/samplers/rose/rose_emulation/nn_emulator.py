@@ -28,18 +28,9 @@ from sklearn.decomposition import IncrementalPCA
 import scipy
 import scipy.stats
 
-from .three_by_two.amplitude_prefactor import BlockAmplitudePrefactor, parse_amplitude_prefactor
-from .three_by_two.bin_embedding import build_bin_pair_spec
-from .three_by_two.shared_trunk import build_shared_trunk_spec
-from .three_by_two.vector_blocks import iter_bin_pairs
-from .utils import SIGNED_LOG_NORM_TRANSFORM_SCALE
+from .utils import SIGNED_LOG_NORM_TRANSFORM_SCALE, parse_bool_flag
 # Configure logging
 logger = logging.getLogger(__name__)
-
-# Architectures whose weights are one flat dense stack (params -> outputs).
-DENSE_ARCHITECTURES = ("MLP", "EmbMLP")
-# Architectures with a cosmology trunk shared across probe-specific heads.
-SHARED_TRUNK_ARCHITECTURES = ("SharedTrunkMLP", "SharedTrunkEmbMLP")
 
 # Set TensorFlow data type
 DTYPE = tf.float32
@@ -80,9 +71,17 @@ DEVICE = get_device()
 class CosmoPowerNN(tf.keras.Model):
     """Main neural network model for cosmological emulation.
     
-    This class implements MLP architecture for emulating
+    This class implements the plain MLP architecture for emulating
     cosmological calculations. It handles data preprocessing, training,
     and prediction with comprehensive error handling and logging.
+
+    The 3x2pt architectures (EmbMLP, SharedTrunkMLP, SharedTrunkEmbMLP)
+    are subclasses in ``three_by_two/networks.py`` that override the
+    architecture hooks: ``_configure_architecture``, ``_build_network``,
+    ``_core_tf``, ``_core_np``, ``update_emulator_parameters``,
+    ``restore_emulator_parameters``, ``_architecture_save_entries``,
+    ``_restore_architecture`` and ``_print_architecture_summary``.
+    Use :func:`network_class` or :func:`load_network` to get the right one.
     
     Args:
         parameters: List of parameter names
@@ -98,11 +97,8 @@ class CosmoPowerNN(tf.keras.Model):
         optimizer: TensorFlow optimizer to use
         verbose: Whether to print detailed information
         architecture_type: 'MLP', 'EmbMLP', 'SharedTrunkMLP' or 'SharedTrunkEmbMLP'
-        shared_trunk_spec: Probe partition / parameter routing (shared-trunk only)
-        head_n_hidden: Per-probe head widths (shared-trunk only); defaults to
-            the last two trunk widths
-        trunk_skip_connection: Feed the raw cosmological parameters to each head
-            alongside the trunk latent (shared-trunk only)
+        architecture_options: Extra options for the 3x2pt architectures,
+            passed to ``_configure_architecture``
     """
     
     def __init__(self,
@@ -122,23 +118,13 @@ class CosmoPowerNN(tf.keras.Model):
                  loss_function: str = "standard",
                  loss_data_feat: Optional[np.ndarray] = None,
                  loss_inv_feat: Optional[np.ndarray] = None,
-                 bin_pair_spec: Optional[Dict[str, Any]] = None,
-                 embedding_dim: int = 4,
-                 shared_trunk_spec: Optional[Dict[str, Any]] = None,
-                 head_n_hidden: Optional[List[int]] = None,
-                 trunk_skip_connection: bool = True,
+                 architecture_options: Optional[Dict[str, Any]] = None,
                  **kwargs):
         
         super(CosmoPowerNN, self).__init__(**kwargs)
         
         self.architecture_type = architecture_type
-        # EmbMLP only; restore() overwrites these from the saved model.
-        self.bin_pair_spec = bin_pair_spec
-        self.embedding_dim = int(embedding_dim)
-        # SharedTrunkMLP only; restore() overwrites these from the saved model.
-        self.shared_trunk_spec = shared_trunk_spec
-        self.head_n_hidden = list(head_n_hidden) if head_n_hidden else []
-        self.trunk_skip_connection = bool(trunk_skip_connection)
+        self._configure_architecture(**(architecture_options or {}))
         self.verbose = verbose
         self.loss_data_feat = None
         self.loss_inv_feat = None
@@ -236,215 +222,20 @@ class CosmoPowerNN(tf.keras.Model):
             self.features_std_, dtype=DTYPE, name='features_std'
         )
 
+    def _configure_architecture(self, **options: Any) -> None:
+        """Store architecture-specific options; the plain MLP has none."""
+        if options:
+            raise ValueError(
+                f"Unexpected options for the {self.architecture_type} network: "
+                f"{sorted(options)}"
+            )
+
     def _build_network(self, trainable: bool) -> None:
-        """Build the neural network architecture."""
-        if self.architecture_type == "MLP":
-            self._build_mlp_network(trainable)
-        elif self.architecture_type == "EmbMLP":
-            self._build_embmlp_network(trainable)
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            self._build_shared_trunk_network(trainable)
-        else:
-            raise ValueError(f"Unknown architecture type: {self.architecture_type}")
-
-    def _build_embmlp_network(self, trainable: bool) -> None:
-        """Build the bin-pair-conditioned MLP.
-
-        The trunk maps ``[params | probe emb | slot1 emb | slot2 emb]`` to one
-        bin pair's ell nodes, so its output width is the shared ell grid rather
-        than the full theory vector. Pair predictions are gathered back into
-        flat-vector order in :meth:`_embmlp_core`.
-        """
-        if not self.bin_pair_spec:
-            raise ValueError(
-                "architecture_type='EmbMLP' requires bin_pair_spec "
-                "(build it with bin_embedding.build_bin_pair_spec)"
-            )
-        spec = self.bin_pair_spec
-        if int(spec["n_modes"]) != int(self.n_modes):
-            raise ValueError(
-                f"EmbMLP: bin_pair_spec covers {spec['n_modes']} modes but the "
-                f"network declares {self.n_modes}"
-            )
-
-        self.n_pairs = int(spec["n_pairs"])
-        self.n_ell_grid = int(spec["n_ell_grid"])
-        self.slot_rows = tf.constant(
-            np.asarray(spec["slot_rows"], dtype=np.int64), dtype=tf.int64
-        )
-        self.gather_index = tf.constant(
-            np.asarray(spec["gather_index"], dtype=np.int64), dtype=tf.int64
-        )
-        self.n_slots = int(self.slot_rows.shape[1])
-
-        trunk_input = self.n_parameters + self.n_slots * self.embedding_dim
-        self.architecture = [trunk_input] + self.n_hidden + [self.n_ell_grid]
-        self.n_layers = len(self.architecture) - 1
-
-        self.E = tf.Variable(
-            tf.random.normal([int(spec["table_size"]), self.embedding_dim], 0., 1e-1),
-            name="bin_embedding",
-            trainable=trainable,
-        )
-        self._create_dense_variables(trainable)
-
-    def _build_mlp_network(self, trainable: bool) -> None:
         """Build MLP architecture with custom activation functions."""
         # Architecture definition
         self.architecture = [self.n_parameters] + self.n_hidden + [self.n_modes]
         self.n_layers = len(self.architecture) - 1
         self._create_dense_variables(trainable)
-
-    @property
-    def _uses_bin_embedding(self) -> bool:
-        """True when each head predicts one bin pair's ell nodes at a time."""
-        return self.architecture_type == "SharedTrunkEmbMLP"
-
-    def _build_shared_trunk_network(self, trainable: bool) -> None:
-        """Build one cosmology trunk plus one head per probe.
-
-        The trunk maps the cosmological parameters to a latent ``z`` that every
-        probe reuses; each head maps ``[z | cosmo params | that probe's nuisance
-        params]`` to that probe's modes. Head outputs are concatenated and
-        gathered back into likelihood order in :meth:`_shared_trunk_core_tf`.
-
-        For ``SharedTrunkEmbMLP`` the head input also carries two bin-embedding
-        rows and the head emits a single bin pair's ell nodes, so every pair of
-        a probe shares that head's weights.
-
-        Unlike :meth:`_create_dense_variables`, the trunk activates *every*
-        layer: its output is a hidden representation, not a prediction.
-        """
-        if not self.shared_trunk_spec:
-            raise ValueError(
-                f"architecture_type='{self.architecture_type}' requires "
-                "shared_trunk_spec (build it with "
-                "shared_trunk.build_shared_trunk_spec)"
-            )
-        spec = self.shared_trunk_spec
-        if int(spec["n_modes"]) != int(self.n_modes):
-            raise ValueError(
-                f"{self.architecture_type}: shared_trunk_spec covers "
-                f"{spec['n_modes']} modes but the network declares "
-                f"{self.n_modes}"
-            )
-        if self._uses_bin_embedding and "per_probe_pairs" not in spec:
-            raise ValueError(
-                "architecture_type='SharedTrunkEmbMLP' requires a "
-                "shared_trunk_spec built with bin_embedding=True"
-            )
-
-        self.probe_names = [str(p) for p in spec["probes"]]
-        self.trunk_param_index = tf.constant(
-            np.asarray(spec["trunk_param_index"], dtype=np.int64), dtype=tf.int64
-        )
-        self.head_param_index = [
-            tf.constant(np.asarray(idx, dtype=np.int64), dtype=tf.int64)
-            for idx in spec["head_param_index"]
-        ]
-        self.mode_gather_index = tf.constant(
-            np.asarray(spec["gather_index"], dtype=np.int64), dtype=tf.int64
-        )
-
-        if not self.head_n_hidden:
-            # Heads default to the last two trunk widths (or the only one).
-            self.head_n_hidden = list(self.n_hidden[-2:])
-
-        n_trunk_in = int(np.asarray(spec["trunk_param_index"]).size)
-        self.trunk_architecture = [n_trunk_in] + list(self.n_hidden)
-        latent = self.trunk_architecture[-1]
-        # The skip connection lets a head see the raw cosmology as well as the
-        # latent, so the trunk width does not cap cosmological sensitivity.
-        head_shared_in = latent + (n_trunk_in if self.trunk_skip_connection else 0)
-
-        self.trunk_W, self.trunk_b, self.trunk_alphas, self.trunk_betas = (
-            self._dense_block_variables(
-                self.trunk_architecture, trainable, "trunk", activate_last=True
-            )
-        )
-
-        if self._uses_bin_embedding:
-            pairs = spec["per_probe_pairs"]
-            self.head_slot_rows = [
-                tf.constant(np.asarray(p["slot_rows"], dtype=np.int64), dtype=tf.int64)
-                for p in pairs
-            ]
-            self.head_n_pairs = [int(p["n_pairs"]) for p in pairs]
-            self.head_n_ell_grid = [int(p["n_ell_grid"]) for p in pairs]
-            self.n_slots = int(np.asarray(pairs[0]["slot_rows"]).shape[1])
-            self.E = tf.Variable(
-                tf.random.normal(
-                    [int(spec["table_size"]), self.embedding_dim], 0., 1e-1
-                ),
-                name="bin_embedding",
-                trainable=trainable,
-            )
-
-        self.head_architectures = []
-        self.head_W, self.head_b, self.head_alphas, self.head_betas = [], [], [], []
-        for i, probe in enumerate(self.probe_names):
-            n_head_params = int(np.asarray(spec["head_param_index"][i]).size)
-            if self._uses_bin_embedding:
-                head_in = (
-                    head_shared_in
-                    + n_head_params
-                    + self.n_slots * self.embedding_dim
-                )
-                head_out = self.head_n_ell_grid[i]
-            else:
-                head_in = head_shared_in + n_head_params
-                head_out = int(np.asarray(spec["probe_mode_index"][i]).size)
-            widths = [head_in] + list(self.head_n_hidden) + [head_out]
-            self.head_architectures.append(widths)
-            W, b, alphas, betas = self._dense_block_variables(
-                widths, trainable, f"head_{i}", activate_last=False
-            )
-            self.head_W.append(W)
-            self.head_b.append(b)
-            self.head_alphas.append(alphas)
-            self.head_betas.append(betas)
-
-        logger.info(
-            "%s: trunk %s shared by %d head(s) %s",
-            self.architecture_type,
-            self.trunk_architecture,
-            len(self.probe_names),
-            {p: w for p, w in zip(self.probe_names, self.head_architectures)},
-        )
-
-    def _dense_block_variables(
-        self,
-        widths: List[int],
-        trainable: bool,
-        prefix: str,
-        activate_last: bool = False,
-    ) -> Tuple[List[tf.Variable], List[tf.Variable], List[tf.Variable], List[tf.Variable]]:
-        """Allocate weights/biases/activation parameters for one dense block."""
-        W, b, alphas, betas = [], [], [], []
-        n_layers = len(widths) - 1
-        for i in range(n_layers):
-            W.append(tf.Variable(
-                tf.random.normal([widths[i], widths[i + 1]], 0., 1e-3),
-                name=f"{prefix}_W_{i}",
-                trainable=trainable,
-            ))
-            b.append(tf.Variable(
-                tf.zeros([widths[i + 1]]),
-                name=f"{prefix}_b_{i}",
-                trainable=trainable,
-            ))
-        for i in range(n_layers if activate_last else n_layers - 1):
-            alphas.append(tf.Variable(
-                tf.random.normal([widths[i + 1]]),
-                name=f"{prefix}_alphas_{i}",
-                trainable=trainable,
-            ))
-            betas.append(tf.Variable(
-                tf.random.normal([widths[i + 1]]),
-                name=f"{prefix}_betas_{i}",
-                trainable=trainable,
-            ))
-        return W, b, alphas, betas
 
     def _create_dense_variables(self, trainable: bool) -> None:
         """Allocate dense weights/biases and activation parameters."""
@@ -512,96 +303,9 @@ class CosmoPowerNN(tf.keras.Model):
             h = self.activation(linear_out, self.alphas[i], self.betas[i])
         return tf.matmul(h, self.W[-1]) + self.b[-1]
 
-    def _embmlp_core_tf(self, x: tf.Tensor) -> tf.Tensor:
-        """Evaluate every bin pair, then gather back into flat-vector order.
-
-        Pairs are stacked along the batch axis, so all pairs share the trunk
-        weights and differ only through their embedding rows.
-        """
-        batch = tf.shape(x)[0]
-        # (n_pairs, n_slots * embedding_dim): fixed for a trained model.
-        emb = tf.reshape(
-            tf.gather(self.E, self.slot_rows),
-            [self.n_pairs, self.n_slots * self.embedding_dim],
-        )
-        x_pairs = tf.tile(tf.expand_dims(x, 1), [1, self.n_pairs, 1])
-        emb_pairs = tf.tile(tf.expand_dims(emb, 0), [batch, 1, 1])
-        h = tf.reshape(
-            tf.concat([x_pairs, emb_pairs], axis=-1),
-            [-1, self.architecture[0]],
-        )
-        out = self._dense_stack_tf(h)
-        out = tf.reshape(out, [batch, self.n_pairs * self.n_ell_grid])
-        return tf.gather(out, self.gather_index, axis=1)
-
-    def _run_dense_block_tf(
-        self,
-        h: tf.Tensor,
-        W: List[tf.Variable],
-        b: List[tf.Variable],
-        alphas: List[tf.Variable],
-        betas: List[tf.Variable],
-    ) -> tf.Tensor:
-        """Run one dense block; layers past ``len(alphas)`` stay linear."""
-        n_activated = len(alphas)
-        for i in range(len(W)):
-            linear_out = tf.matmul(h, W[i]) + b[i]
-            if i < n_activated:
-                h = self.activation(linear_out, alphas[i], betas[i])
-            else:
-                h = linear_out
-        return h
-
-    def _shared_trunk_core_tf(self, x: tf.Tensor) -> tf.Tensor:
-        """Run the shared cosmology trunk, then each probe head.
-
-        Heads write disjoint slices of the theory vector, so their outputs are
-        concatenated and gathered back into likelihood order. For
-        ``SharedTrunkEmbMLP`` a head's bin pairs are stacked along the batch
-        axis, so they all share that head's weights and differ only through
-        their embedding rows.
-        """
-        trunk_in = tf.gather(x, self.trunk_param_index, axis=1)
-        z = self._run_dense_block_tf(
-            trunk_in, self.trunk_W, self.trunk_b, self.trunk_alphas, self.trunk_betas
-        )
-        if self.trunk_skip_connection:
-            z = tf.concat([z, trunk_in], axis=1)
-
-        batch = tf.shape(x)[0]
-        outputs = []
-        for i in range(len(self.probe_names)):
-            head_in = z
-            if int(self.head_param_index[i].shape[0]) > 0:
-                head_in = tf.concat(
-                    [z, tf.gather(x, self.head_param_index[i], axis=1)], axis=1
-                )
-            if self._uses_bin_embedding:
-                n_pairs = self.head_n_pairs[i]
-                n_ell = self.head_n_ell_grid[i]
-                # (n_pairs, n_slots * embedding_dim): fixed for a trained model.
-                emb = tf.reshape(
-                    tf.gather(self.E, self.head_slot_rows[i]),
-                    [n_pairs, self.n_slots * self.embedding_dim],
-                )
-                ctx_pairs = tf.tile(tf.expand_dims(head_in, 1), [1, n_pairs, 1])
-                emb_pairs = tf.tile(tf.expand_dims(emb, 0), [batch, 1, 1])
-                head_in = tf.reshape(
-                    tf.concat([ctx_pairs, emb_pairs], axis=-1),
-                    [-1, self.head_architectures[i][0]],
-                )
-            out = self._run_dense_block_tf(
-                head_in,
-                self.head_W[i],
-                self.head_b[i],
-                self.head_alphas[i],
-                self.head_betas[i],
-            )
-            if self._uses_bin_embedding:
-                out = tf.reshape(out, [batch, n_pairs * n_ell])
-            outputs.append(out)
-        out = tf.concat(outputs, axis=1) if len(outputs) > 1 else outputs[0]
-        return tf.gather(out, self.mode_gather_index, axis=1)
+    def _core_tf(self, x: tf.Tensor) -> tf.Tensor:
+        """Network body: normalized parameters to normalized features."""
+        return self._dense_stack_tf(x)
 
     def predictions_normalized_tf(self, x: tf.Tensor) -> tf.Tensor:
         """Forward pass from already-normalized parameters to features.
@@ -609,14 +313,7 @@ class CosmoPowerNN(tf.keras.Model):
         Split out from :meth:`predictions_tf` so the NUTS autodiff path can
         share one implementation per architecture.
         """
-        if self.architecture_type == "MLP":
-            output = self._dense_stack_tf(x)
-        elif self.architecture_type == "EmbMLP":
-            output = self._embmlp_core_tf(x)
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            output = self._shared_trunk_core_tf(x)
-        else:
-            raise NotImplementedError(f"Prediction not implemented for architecture: {self.architecture_type}")
+        output = self._core_tf(x)
 
         # Denormalize output
         return output * self.features_std + self.features_mean
@@ -650,20 +347,14 @@ class CosmoPowerNN(tf.keras.Model):
         # Normalize inputs
         x = (parameters_arr - self.parameters_mean_) / self.parameters_std_
 
-        if self.architecture_type == "MLP":
-            output = self._dense_stack_np(x)
-        elif self.architecture_type == "EmbMLP":
-            output = self._embmlp_core_np(x)
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            output = self._shared_trunk_core_np(x)
-        else:
-            raise NotImplementedError(
-                f"NumPy forward pass not implemented for architecture: "
-                f"{self.architecture_type}"
-            )
+        output = self._core_np(x)
 
         # Denormalize and return
         return output * self.features_std_ + self.features_mean_
+
+    def _core_np(self, x: np.ndarray) -> np.ndarray:
+        """NumPy equivalent of :meth:`_core_tf`."""
+        return self._dense_stack_np(x)
 
     def _dense_stack_np(self, h: np.ndarray) -> np.ndarray:
         """NumPy equivalent of :meth:`_dense_stack_tf`."""
@@ -673,89 +364,6 @@ class CosmoPowerNN(tf.keras.Model):
             h = (self.betas_[i] + (1.0 - self.betas_[i]) * sigmoid_part) * linear_out
 
         return np.dot(h, self.W_[-1]) + self.b_[-1]
-
-    def _run_dense_block_np(
-        self,
-        h: np.ndarray,
-        W: List[np.ndarray],
-        b: List[np.ndarray],
-        alphas: List[np.ndarray],
-        betas: List[np.ndarray],
-    ) -> np.ndarray:
-        """NumPy equivalent of :meth:`_run_dense_block_tf`."""
-        n_activated = len(alphas)
-        for i in range(len(W)):
-            linear_out = np.dot(h, W[i]) + b[i]
-            if i < n_activated:
-                sigmoid_part = 1.0 / (1.0 + np.exp(-alphas[i] * linear_out))
-                h = (betas[i] + (1.0 - betas[i]) * sigmoid_part) * linear_out
-            else:
-                h = linear_out
-        return h
-
-    def _shared_trunk_core_np(self, x: np.ndarray) -> np.ndarray:
-        """NumPy equivalent of :meth:`_shared_trunk_core_tf`."""
-        spec = self.shared_trunk_spec
-        trunk_idx = np.asarray(spec["trunk_param_index"], dtype=int)
-        gather_index = np.asarray(spec["gather_index"], dtype=int)
-
-        trunk_in = x[:, trunk_idx]
-        z = self._run_dense_block_np(
-            trunk_in,
-            self.trunk_W_,
-            self.trunk_b_,
-            self.trunk_alphas_,
-            self.trunk_betas_,
-        )
-        if self.trunk_skip_connection:
-            z = np.concatenate([z, trunk_in], axis=1)
-
-        batch = x.shape[0]
-        outputs = []
-        for i in range(len(spec["probes"])):
-            head_idx = np.asarray(spec["head_param_index"][i], dtype=int)
-            head_in = z if head_idx.size == 0 else np.concatenate(
-                [z, x[:, head_idx]], axis=1
-            )
-            if self._uses_bin_embedding:
-                pair = spec["per_probe_pairs"][i]
-                slot_rows = np.asarray(pair["slot_rows"], dtype=int)
-                n_pairs = int(pair["n_pairs"])
-                n_ell = int(pair["n_ell_grid"])
-                emb = self.E_[slot_rows].reshape(n_pairs, -1)
-                ctx_pairs = np.repeat(head_in[:, None, :], n_pairs, axis=1)
-                emb_pairs = np.broadcast_to(emb, (batch, *emb.shape))
-                head_in = np.concatenate(
-                    [ctx_pairs, emb_pairs], axis=-1
-                ).reshape(batch * n_pairs, -1)
-            out = self._run_dense_block_np(
-                head_in,
-                self.head_W_[i],
-                self.head_b_[i],
-                self.head_alphas_[i],
-                self.head_betas_[i],
-            )
-            if self._uses_bin_embedding:
-                out = out.reshape(batch, n_pairs * n_ell)
-            outputs.append(out)
-        out = np.concatenate(outputs, axis=1) if len(outputs) > 1 else outputs[0]
-        return out[:, gather_index]
-
-    def _embmlp_core_np(self, x: np.ndarray) -> np.ndarray:
-        """NumPy equivalent of :meth:`_embmlp_core_tf`."""
-        spec = self.bin_pair_spec
-        slot_rows = np.asarray(spec["slot_rows"], dtype=int)
-        gather_index = np.asarray(spec["gather_index"], dtype=int)
-        n_pairs = int(spec["n_pairs"])
-        n_ell_grid = int(spec["n_ell_grid"])
-
-        batch = x.shape[0]
-        emb = self.E_[slot_rows].reshape(n_pairs, -1)
-        x_pairs = np.repeat(x[:, None, :], n_pairs, axis=1)
-        emb_pairs = np.broadcast_to(emb, (batch, *emb.shape))
-        h = np.concatenate([x_pairs, emb_pairs], axis=-1).reshape(batch * n_pairs, -1)
-        out = self._dense_stack_np(h).reshape(batch, n_pairs * n_ell_grid)
-        return out[:, gather_index]
 
     def predictions_np(self, parameters_dict: Dict[str, np.ndarray]) -> np.ndarray:
         """Make predictions using NumPy forward pass.
@@ -789,83 +397,29 @@ class CosmoPowerNN(tf.keras.Model):
         Used as the early-stopping checkpoint: call when validation loss
         improves so :meth:`restore_emulator_parameters` can roll back later.
         """
-        if self.architecture_type in DENSE_ARCHITECTURES:
-            self.emulator_parameters = {
-                "W": [w.numpy() for w in self.W],
-                "b": [b.numpy() for b in self.b],
-                "alphas": [a.numpy() for a in self.alphas],
-                "betas": [b.numpy() for b in self.betas],
-            }
-            # Also store as individual arrays for NumPy forward pass
-            self.W_ = [w.numpy() for w in self.W]
-            self.b_ = [b.numpy() for b in self.b]
-            self.alphas_ = [a.numpy() for a in self.alphas]
-            self.betas_ = [b.numpy() for b in self.betas]
-            if self.architecture_type == "EmbMLP":
-                self.emulator_parameters["E"] = self.E.numpy()
-                self.E_ = self.E.numpy()
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            self.trunk_W_ = [w.numpy() for w in self.trunk_W]
-            self.trunk_b_ = [b.numpy() for b in self.trunk_b]
-            self.trunk_alphas_ = [a.numpy() for a in self.trunk_alphas]
-            self.trunk_betas_ = [b.numpy() for b in self.trunk_betas]
-            self.head_W_ = [[w.numpy() for w in head] for head in self.head_W]
-            self.head_b_ = [[b.numpy() for b in head] for head in self.head_b]
-            self.head_alphas_ = [[a.numpy() for a in head] for head in self.head_alphas]
-            self.head_betas_ = [[b.numpy() for b in head] for head in self.head_betas]
-            self.emulator_parameters = {
-                "trunk_W": self.trunk_W_,
-                "trunk_b": self.trunk_b_,
-                "trunk_alphas": self.trunk_alphas_,
-                "trunk_betas": self.trunk_betas_,
-                "head_W": self.head_W_,
-                "head_b": self.head_b_,
-                "head_alphas": self.head_alphas_,
-                "head_betas": self.head_betas_,
-            }
-            if self._uses_bin_embedding:
-                self.E_ = self.E.numpy()
-                self.emulator_parameters["E"] = self.E_
-        else:
-            raise NotImplementedError(f"Update emulator parameters not implemented for architecture: {self.architecture_type}")
+        self.emulator_parameters = {
+            "W": [w.numpy() for w in self.W],
+            "b": [b.numpy() for b in self.b],
+            "alphas": [a.numpy() for a in self.alphas],
+            "betas": [b.numpy() for b in self.betas],
+        }
+        # Also store as individual arrays for NumPy forward pass
+        self.W_ = [w.numpy() for w in self.W]
+        self.b_ = [b.numpy() for b in self.b]
+        self.alphas_ = [a.numpy() for a in self.alphas]
+        self.betas_ = [b.numpy() for b in self.betas]
 
     def restore_emulator_parameters(self) -> None:
         """Load the last ``update_emulator_parameters`` snapshot into TF Variables."""
-        if self.architecture_type in DENSE_ARCHITECTURES:
-            if not hasattr(self, "W_") or self.W_ is None:
-                logger.warning("No emulator parameter snapshot to restore")
-                return
-            for i in range(len(self.W_)):
-                self.W[i].assign(self.W_[i])
-                self.b[i].assign(self.b_[i])
-            for i in range(len(self.alphas_)):
-                self.alphas[i].assign(self.alphas_[i])
-                self.betas[i].assign(self.betas_[i])
-            if self.architecture_type == "EmbMLP":
-                self.E.assign(self.E_)
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            if not hasattr(self, "trunk_W_") or self.trunk_W_ is None:
-                logger.warning("No emulator parameter snapshot to restore")
-                return
-            for i in range(len(self.trunk_W_)):
-                self.trunk_W[i].assign(self.trunk_W_[i])
-                self.trunk_b[i].assign(self.trunk_b_[i])
-            for i in range(len(self.trunk_alphas_)):
-                self.trunk_alphas[i].assign(self.trunk_alphas_[i])
-                self.trunk_betas[i].assign(self.trunk_betas_[i])
-            for h in range(len(self.head_W_)):
-                for i in range(len(self.head_W_[h])):
-                    self.head_W[h][i].assign(self.head_W_[h][i])
-                    self.head_b[h][i].assign(self.head_b_[h][i])
-                for i in range(len(self.head_alphas_[h])):
-                    self.head_alphas[h][i].assign(self.head_alphas_[h][i])
-                    self.head_betas[h][i].assign(self.head_betas_[h][i])
-            if self._uses_bin_embedding:
-                self.E.assign(self.E_)
-        else:
-            raise NotImplementedError(
-                f"Restore not implemented for architecture: {self.architecture_type}"
-            )
+        if not hasattr(self, "W_") or self.W_ is None:
+            logger.warning("No emulator parameter snapshot to restore")
+            return
+        for i in range(len(self.W_)):
+            self.W[i].assign(self.W_[i])
+            self.b[i].assign(self.b_[i])
+        for i in range(len(self.alphas_)):
+            self.alphas[i].assign(self.alphas_[i])
+            self.betas[i].assign(self.betas_[i])
 
     @tf.function
     def compute_loss_standard(self, training_parameters: tf.Tensor, training_features: tf.Tensor) -> tf.Tensor:
@@ -1149,88 +703,23 @@ class CosmoPowerNN(tf.keras.Model):
             "n_hidden": getattr(self, 'n_hidden', [])
         }
         
-        if self.architecture_type in DENSE_ARCHITECTURES:
-            # Use the extracted numpy weights (W_, b_, etc.) instead of TF variables
-            save_dict["weights"] = {
-                "W": [w.tolist() for w in self.W_],
-                "b": [b.tolist() for b in self.b_],
-                "alphas": [a.tolist() for a in self.alphas_],
-                "betas": [b.tolist() for b in self.betas_]
-            }
-            if self.architecture_type == "EmbMLP":
-                save_dict["weights"]["E"] = self.E_.tolist()
-                save_dict["bin_pair_spec"] = self.bin_pair_spec
-                save_dict["embedding_dim"] = self.embedding_dim
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            save_dict["weights"] = {
-                "trunk_W": [w.tolist() for w in self.trunk_W_],
-                "trunk_b": [b.tolist() for b in self.trunk_b_],
-                "trunk_alphas": [a.tolist() for a in self.trunk_alphas_],
-                "trunk_betas": [b.tolist() for b in self.trunk_betas_],
-                "head_W": [[w.tolist() for w in head] for head in self.head_W_],
-                "head_b": [[b.tolist() for b in head] for head in self.head_b_],
-                "head_alphas": [
-                    [a.tolist() for a in head] for head in self.head_alphas_
-                ],
-                "head_betas": [
-                    [b.tolist() for b in head] for head in self.head_betas_
-                ],
-            }
-            if self._uses_bin_embedding:
-                save_dict["weights"]["E"] = self.E_.tolist()
-                save_dict["embedding_dim"] = self.embedding_dim
-            save_dict["shared_trunk_spec"] = self._shared_trunk_spec_state()
-            save_dict["head_n_hidden"] = list(self.head_n_hidden)
-            save_dict["trunk_skip_connection"] = self.trunk_skip_connection
-        else:
-            raise NotImplementedError(f"Save not implemented for architecture: {self.architecture_type}")
+        save_dict.update(self._architecture_save_entries())
 
         # Save main model file
         np.savez_compressed(filename + ".npz", **save_dict)
         logger.info(f"Model saved to {filename}.npz")
 
-    def _shared_trunk_spec_state(self) -> Dict[str, Any]:
-        """Plain-container copy of the spec for ``.npz`` storage.
-
-        Keras wraps list/dict attributes of a Model, and those wrappers would
-        otherwise be pickled into the saved file.
-        """
-        spec = self.shared_trunk_spec
-        state: Dict[str, Any] = {
-            "probes": [str(p) for p in spec["probes"]],
-            "parameters": [str(p) for p in spec["parameters"]],
-            "probe_mode_index": [
-                np.asarray(idx, dtype=np.int64) for idx in spec["probe_mode_index"]
-            ],
-            "gather_index": np.asarray(spec["gather_index"], dtype=np.int64),
-            "n_modes": int(spec["n_modes"]),
-            "trunk_parameters": [str(p) for p in spec["trunk_parameters"]],
-            "trunk_param_index": np.asarray(
-                spec["trunk_param_index"], dtype=np.int64
-            ),
-            "head_parameters": [
-                [str(p) for p in head] for head in spec["head_parameters"]
-            ],
-            "head_param_index": [
-                np.asarray(idx, dtype=np.int64) for idx in spec["head_param_index"]
-            ],
+    def _architecture_save_entries(self) -> Dict[str, Any]:
+        """Weights and architecture-specific entries for the saved model."""
+        # Use the extracted numpy weights (W_, b_, etc.) instead of TF variables
+        return {
+            "weights": {
+                "W": [w.tolist() for w in self.W_],
+                "b": [b.tolist() for b in self.b_],
+                "alphas": [a.tolist() for a in self.alphas_],
+                "betas": [b.tolist() for b in self.betas_]
+            }
         }
-        if "per_probe_pairs" in spec:
-            state["table_size"] = int(spec["table_size"])
-            state["source_bins"] = [int(b) for b in spec["source_bins"]]
-            state["lens_bins"] = [int(b) for b in spec["lens_bins"]]
-            state["per_probe_pairs"] = [
-                {
-                    "name": str(p["name"]),
-                    "slot_rows": np.asarray(p["slot_rows"], dtype=np.int64),
-                    "n_pairs": int(p["n_pairs"]),
-                    "n_ell_grid": int(p["n_ell_grid"]),
-                    "output_offset": int(p["output_offset"]),
-                    "pairs": [list(t) for t in p["pairs"]],
-                }
-                for p in spec["per_probe_pairs"]
-            ]
-        return state
 
     def restore(self, filename: str) -> None:
         """Load pre-trained model from file.
@@ -1250,6 +739,11 @@ class CosmoPowerNN(tf.keras.Model):
         
         # Restore basic attributes
         self.architecture_type = str(data["architecture_type"])
+        if network_class(self.architecture_type) is not type(self):
+            raise ValueError(
+                f"{filename} holds a {self.architecture_type} network; "
+                "restore it with load_network()"
+            )
         self.loss_function = str(data["loss_function"])
         self.parameters_mean_ = np.array(data["parameters_mean"])
         self.parameters_std_ = np.array(data["parameters_std"])
@@ -1266,48 +760,20 @@ class CosmoPowerNN(tf.keras.Model):
         if "n_hidden" in data:
             self.n_hidden = list(data["n_hidden"])
         
-        # Restore weights for the dense-trunk architectures
-        if self.architecture_type in DENSE_ARCHITECTURES and "weights" in data:
-            weights = data["weights"].item()
-            self.W_ = [np.array(w) for w in weights["W"]]
-            self.b_ = [np.array(b) for b in weights["b"]]
-            self.alphas_ = [np.array(a) for a in weights["alphas"]]
-            self.betas_ = [np.array(b) for b in weights["betas"]]
-            if self.architecture_type == "EmbMLP":
-                from .three_by_two.bin_embedding import spec_from_state
-
-                self.E_ = np.array(weights["E"])
-                self.bin_pair_spec = spec_from_state(data["bin_pair_spec"])
-                self.embedding_dim = int(data["embedding_dim"])
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES and "weights" in data:
-            from .three_by_two.shared_trunk import spec_from_state as shared_trunk_spec_from_state
-
-            weights = data["weights"].item()
-            self.trunk_W_ = [np.array(w) for w in weights["trunk_W"]]
-            self.trunk_b_ = [np.array(b) for b in weights["trunk_b"]]
-            self.trunk_alphas_ = [np.array(a) for a in weights["trunk_alphas"]]
-            self.trunk_betas_ = [np.array(b) for b in weights["trunk_betas"]]
-            self.head_W_ = [[np.array(w) for w in head] for head in weights["head_W"]]
-            self.head_b_ = [[np.array(b) for b in head] for head in weights["head_b"]]
-            self.head_alphas_ = [
-                [np.array(a) for a in head] for head in weights["head_alphas"]
-            ]
-            self.head_betas_ = [
-                [np.array(b) for b in head] for head in weights["head_betas"]
-            ]
-            self.shared_trunk_spec = shared_trunk_spec_from_state(
-                data["shared_trunk_spec"]
-            )
-            self.head_n_hidden = [int(n) for n in np.atleast_1d(data["head_n_hidden"])]
-            self.trunk_skip_connection = bool(data["trunk_skip_connection"])
-            if self.architecture_type == "SharedTrunkEmbMLP":
-                self.E_ = np.array(weights["E"])
-                self.embedding_dim = int(data["embedding_dim"])
-        else:
-            raise ValueError(f"Unknown architecture type: {self.architecture_type}")
+        if "weights" not in data:
+            raise ValueError(f"No weights found in saved model {filename}")
+        self._restore_architecture(data)
         
         logger.info(f"Model restored from {filename} with architecture: {self.architecture_type}")
             
+
+    def _restore_architecture(self, data: Any) -> None:
+        """Read the weights and architecture-specific entries of a saved model."""
+        weights = data["weights"].item()
+        self.W_ = [np.array(w) for w in weights["W"]]
+        self.b_ = [np.array(b) for b in weights["b"]]
+        self.alphas_ = [np.array(a) for a in weights["alphas"]]
+        self.betas_ = [np.array(b) for b in weights["betas"]]
 
     def summary(self) -> None:
         """Print detailed model summary."""
@@ -1315,81 +781,18 @@ class CosmoPowerNN(tf.keras.Model):
         print(f" CosmoPower Model Summary ({self.architecture_type})")
         print("="*60)
         
-        if self.architecture_type in DENSE_ARCHITECTURES:
-            self._print_mlp_summary()
-        elif self.architecture_type in SHARED_TRUNK_ARCHITECTURES:
-            self._print_shared_trunk_summary()
-        else:
-            raise NotImplementedError(f"Summary not implemented for architecture: {self.architecture_type}")
+        self._print_architecture_summary()
         
         print("="*60 + "\\n")
 
-    def _print_shared_trunk_summary(self) -> None:
-        """Print trunk / per-head parameter counts."""
-        def block_params(widths: List[int], activate_last: bool) -> int:
-            n_layers = len(widths) - 1
-            total = sum(
-                widths[i] * widths[i + 1] + widths[i + 1] for i in range(n_layers)
-            )
-            n_activated = n_layers if activate_last else n_layers - 1
-            total += sum(2 * widths[i + 1] for i in range(n_activated))
-            return total
-
-        print(f"{'Block':<25} {'Shape':<28} {'Param #':<10}")
-        print("-" * 65)
-
-        total_embedding = 0
-        if self._uses_bin_embedding:
-            table_size = int(self.shared_trunk_spec["table_size"])
-            total_embedding = table_size * self.embedding_dim
-            print(
-                f"{'BinEmbedding (shared)':<25} "
-                f"{str([table_size, self.embedding_dim]):<28} "
-                f"{total_embedding:>10}"
-            )
-
-        trunk_params = block_params(self.trunk_architecture, activate_last=True)
-        print(
-            f"{'Trunk (shared)':<25} {str(list(self.trunk_architecture)):<28} "
-            f"{trunk_params:>10}"
-        )
-        total = trunk_params + total_embedding
-        for i, (probe, widths) in enumerate(
-            zip(self.probe_names, self.head_architectures)
-        ):
-            head_params = block_params(widths, activate_last=False)
-            total += head_params
-            label = "Head " + probe
-            if self._uses_bin_embedding:
-                pair = self.shared_trunk_spec["per_probe_pairs"][i]
-                label += f" (x{int(pair['n_pairs'])} pairs)"
-            print(f"{label:<25} {str(list(widths)):<28} {head_params:>10}")
-
-        print("-" * 65)
-        print(f"Trunk parameters: {list(self.shared_trunk_spec['trunk_parameters'])}")
-        for probe, head in zip(
-            self.probe_names, self.shared_trunk_spec["head_parameters"]
-        ):
-            print(f"Head parameters [{probe}]: {list(head) if head else '(none)'}")
-        print(f"Skip connection into heads: {self.trunk_skip_connection}")
-        print(f"Total params: {total:,}")
-
-    def _print_mlp_summary(self) -> None:
+    def _print_architecture_summary(self) -> None:
         """Print MLP-specific summary."""
-        total_params = 0
-        
         print(f"{'Layer (type)':<25} {'Output Shape':<15} {'Param #':<10}")
         print("-" * 50)
-        
-        if self.architecture_type == "EmbMLP":
-            emb_params = int(self.bin_pair_spec["table_size"]) * self.embedding_dim
-            total_params += emb_params
-            print(
-                f"{'BinEmbedding':<25} "
-                f"({int(self.bin_pair_spec['table_size']):>3},{self.embedding_dim:>3})"
-                f"{'':<4} {emb_params:>10}"
-            )
+        self._print_dense_layers(0)
 
+    def _print_dense_layers(self, total_params: int) -> None:
+        """Print the dense layers and the parameter totals."""
         input_dim = self.architecture[0]
         for i in range(self.n_layers):
             output_dim = self.architecture[i + 1]
@@ -1415,6 +818,33 @@ class CosmoPowerNN(tf.keras.Model):
         print(f"Trainable params: {total_params:,}")
         print("Non-trainable params: 0")
 
+
+
+def network_class(architecture_type: str) -> type:
+    """The network class for an ``nn_model`` name.
+
+    The 3x2pt architectures live in ``three_by_two`` and are only imported
+    when asked for.
+    """
+    if architecture_type == "MLP":
+        return CosmoPowerNN
+    from .three_by_two import networks
+    if architecture_type == "EmbMLP":
+        return networks.EmbMLPNN
+    if architecture_type in networks.SHARED_TRUNK_ARCHITECTURES:
+        return networks.SharedTrunkNN
+    raise ValueError(f"Unknown architecture type: {architecture_type}")
+
+
+def load_network(filename: str) -> CosmoPowerNN:
+    """Restore a saved network, using the class its file asks for."""
+    npz = filename if filename.endswith(".npz") else filename + ".npz"
+    if not os.path.exists(npz):
+        raise FileNotFoundError(f"Model file not found: {npz}")
+    with np.load(npz, allow_pickle=True) as data:
+        architecture_type = str(data["architecture_type"])
+    cls = network_class(architecture_type)
+    return cls(restore=True, restore_filename=filename)
 
 
 class NNEmulator:
@@ -1481,8 +911,11 @@ class NNEmulator:
         self.trunk_params = list(trunk_params) if trunk_params else None
         self.loss_function = loss_function
         self.iteration = iteration
-        self.amplitude_prefactor_enabled = parse_amplitude_prefactor(amplitude_prefactor)
-        self.amplitude_prefactor: Optional[BlockAmplitudePrefactor] = None
+        self.amplitude_prefactor_enabled = parse_bool_flag(
+            amplitude_prefactor, "amplitude_prefactor"
+        )
+        # A three_by_two.amplitude_prefactor.BlockAmplitudePrefactor when enabled
+        self.amplitude_prefactor: Optional[Any] = None
         # Metadata / probe list for PCA_per_bin (and name inference ≤3.19)
         self.vector_metadata: Optional[Dict[str, Any]] = None
         self.amplitude_prefactor_spectra: Optional[Any] = None
@@ -1519,6 +952,8 @@ class NNEmulator:
             raise ValueError(
                 "amplitude_prefactor=T but no fiducial vector metadata is available."
             )
+        from .three_by_two.amplitude_prefactor import BlockAmplitudePrefactor
+
         self.amplitude_prefactor = BlockAmplitudePrefactor.from_metadata(
             metadata, self.model_parameters, spectra=spectra
         )
@@ -1568,7 +1003,8 @@ class NNEmulator:
         elif self.data_transformation == 'PCA':
             return self._pca_transform(model_datavector)
         elif self.data_transformation == 'PCA_per_bin':
-            return self._pca_per_bin_transform(model_datavector)
+            from .three_by_two.pca_per_bin import pca_per_bin_transform
+            return pca_per_bin_transform(self, model_datavector)
         else:
             raise ValueError(f"Unknown data transformation: {self.data_transformation}")
 
@@ -1671,110 +1107,6 @@ class NNEmulator:
         
         return (pca_data - self.y_mean) / self.y_std
 
-    def _pca_per_bin_transform(self, data: np.ndarray) -> np.ndarray:
-        """PCA independently on each redshift-bin pair, then concatenate coeffs.
-
-        For each contiguous ``(name, bin1, bin2)`` block: z-score modes →
-        ``IncrementalPCA(n_components=min(n_pca, n_modes))`` → append coeffs.
-        Optional amplitude prefactor is applied *before* this (in ``train``).
-        """
-        if self.vector_metadata is None:
-            raise ValueError(
-                "PCA_per_bin requires vector metadata; call "
-                "configure_bin_pair_pca() or configure_amplitude_prefactor() first."
-            )
-        data = np.asarray(data, dtype=float)
-        if data.ndim == 1:
-            data = data.reshape(1, -1)
-        n_samples, n_modes = data.shape
-        blocks = iter_bin_pairs(
-            self.vector_metadata, spectra=self.amplitude_prefactor_spectra
-        )
-        if not blocks:
-            raise ValueError("PCA_per_bin: no bin-pair blocks found in metadata")
-
-        pca_blocks: List[Dict[str, Any]] = []
-        coeff_parts: List[np.ndarray] = []
-        for block in blocks:
-            idx = np.asarray(block["indices"], dtype=int)
-            if idx.size == 0:
-                continue
-            y = data[:, idx]
-            n_feat = y.shape[1]
-            n_comp = min(int(self.n_pca), n_feat, n_samples)
-            if n_comp < 1:
-                continue
-            feat_mean = np.mean(y, axis=0)
-            feat_std = np.maximum(np.std(y, axis=0), 1e-10)
-            normalized = (y - feat_mean) / feat_std
-            pca = IncrementalPCA(n_components=n_comp)
-            pca.fit(normalized)
-            coeffs = pca.transform(normalized)
-            pca_blocks.append(
-                {
-                    "name": block["name"],
-                    "bin1": int(block["bin1"]),
-                    "bin2": int(block["bin2"]),
-                    "indices": idx,
-                    "components": np.asarray(pca.components_, dtype=float),
-                    "features_mean": feat_mean,
-                    "features_std": feat_std,
-                    "n_comp": int(n_comp),
-                }
-            )
-            coeff_parts.append(coeffs)
-
-        if not coeff_parts:
-            raise ValueError("PCA_per_bin: no usable bin-pair blocks after clamping n_pca")
-
-        pca_data = np.concatenate(coeff_parts, axis=1)
-        self.pca_blocks = pca_blocks
-        self.pca_transform_matrix = None
-        # Full-vector placeholders unused by per-bin backtransform
-        self.features_mean = np.zeros(n_modes)
-        self.features_std = np.ones(n_modes)
-
-        self.y_mean = np.mean(pca_data, axis=0)
-        self.y_std = np.maximum(np.std(pca_data, axis=0), 1e-10)
-        logger.info(
-            "PCA_per_bin: %d bin-pairs, n_pca_per_bin<=%d → %d concatenated coeffs "
-            "(from %d modes)",
-            len(pca_blocks),
-            int(self.n_pca),
-            pca_data.shape[1],
-            n_modes,
-        )
-        return (pca_data - self.y_mean) / self.y_std
-
-    def _pca_per_bin_backtransform(self, model_datavector: np.ndarray) -> np.ndarray:
-        """Inverse of :meth:`_pca_per_bin_transform` (PCA-coeff space → data)."""
-        if not self.pca_blocks:
-            raise RuntimeError("PCA_per_bin backtransform: pca_blocks missing")
-        coeffs = np.asarray(model_datavector, dtype=float)
-        single = coeffs.ndim == 1
-        if single:
-            coeffs = coeffs.reshape(1, -1)
-        n_modes = int(len(self.modes)) if self.modes is not None else 0
-        if self.vector_metadata and self.vector_metadata.get("size"):
-            n_modes = int(self.vector_metadata["size"])
-        if n_modes <= 0:
-            n_modes = int(max(int(np.max(b["indices"])) for b in self.pca_blocks) + 1)
-        out = np.zeros((coeffs.shape[0], n_modes), dtype=float)
-        offset = 0
-        for block in self.pca_blocks:
-            n_comp = int(block["n_comp"])
-            c = coeffs[:, offset:offset + n_comp]
-            recon = np.dot(c, block["components"])
-            out[:, block["indices"]] = (
-                recon * block["features_std"] + block["features_mean"]
-            )
-            offset += n_comp
-        if offset != coeffs.shape[1]:
-            raise ValueError(
-                f"PCA_per_bin backtransform: expected {offset} coeffs, got {coeffs.shape[1]}"
-            )
-        return out[0] if single else out
-
     @tf.autograph.experimental.do_not_convert
     def _linna_feature_space_loss_arrays(self) -> Tuple[np.ndarray, np.ndarray]:
         """Build ``d`` and ``C^{-1}`` in NN feature space (LINNA ``Auxilleryfunc``).
@@ -1864,7 +1196,8 @@ class NNEmulator:
             pca_reconstructed = np.dot(model_datavector, self.pca_transform_matrix)
             return pca_reconstructed * self.features_std + self.features_mean
         elif self.data_transformation == 'PCA_per_bin':
-            return self._pca_per_bin_backtransform(model_datavector)
+            from .three_by_two.pca_per_bin import pca_per_bin_backtransform
+            return pca_per_bin_backtransform(self, model_datavector)
         else:
             raise ValueError(f"Unknown data transformation: {self.data_transformation}")
 
@@ -1899,38 +1232,9 @@ class NNEmulator:
                 pca_reconstructed = tf.matmul(pred_intermediate, pca_matrix_tf)
             return pca_reconstructed * features_std_tf + features_mean_tf
         if self.data_transformation == 'PCA_per_bin':
-            return self._pca_per_bin_backtransform_tf(pred_intermediate, dtype=dtype)
+            from .three_by_two.pca_per_bin import pca_per_bin_backtransform_tf
+            return pca_per_bin_backtransform_tf(self, pred_intermediate, dtype=dtype)
         return pred_intermediate
-
-    def _pca_per_bin_backtransform_tf(
-        self, pred_intermediate: "tf.Tensor", dtype=None
-    ) -> "tf.Tensor":
-        """TF inverse of per-bin-pair PCA.
-
-        Bin-pair blocks are a contiguous partition of the flat theory vector in
-        metadata order, so reconstructed segments are concatenated.
-        """
-        if dtype is None:
-            dtype = DTYPE
-        if not self.pca_blocks:
-            raise RuntimeError("PCA_per_bin TF backtransform: pca_blocks missing")
-
-        single = len(pred_intermediate.shape) == 1
-        coeffs = (
-            tf.expand_dims(pred_intermediate, 0) if single else pred_intermediate
-        )
-        parts = []
-        offset = 0
-        for block in self.pca_blocks:
-            n_comp = int(block["n_comp"])
-            c = coeffs[:, offset:offset + n_comp]
-            components = tf.constant(block["components"], dtype=dtype)
-            feat_std = tf.constant(block["features_std"], dtype=dtype)
-            feat_mean = tf.constant(block["features_mean"], dtype=dtype)
-            parts.append(tf.matmul(c, components) * feat_std + feat_mean)
-            offset += n_comp
-        out = tf.concat(parts, axis=-1)
-        return out[0] if single else out
 
     def train(self,
               X: Dict[str, np.ndarray],
@@ -2040,39 +1344,21 @@ class NNEmulator:
         else:
             output_dim = len(self.modes)
 
-        bin_pair_spec = None
-        if self.nn_model == "EmbMLP":
-            if self._is_pca_family(self.data_transformation):
-                raise ValueError(
-                    "nn_model=EmbMLP is incompatible with "
-                    f"data_transformation={self.data_transformation!r}: the "
-                    "network predicts one bin pair's ell nodes at a time, but "
-                    "PCA coefficients have no bin-pair structure. Use "
-                    "weighted_norm / weighted_median_norm / norm / log_norm."
-                )
-            bin_pair_spec = build_bin_pair_spec(
-                self.vector_metadata,
-                output_dim,
-                spectra=self.amplitude_prefactor_spectra,
-            )
+        architecture_options = None
+        if self.nn_model != "MLP":
+            from .three_by_two.networks import build_architecture_options
 
-        shared_trunk_spec = None
-        if self.nn_model in ("SharedTrunkMLP", "SharedTrunkEmbMLP"):
-            if self._is_pca_family(self.data_transformation):
-                raise ValueError(
-                    f"nn_model={self.nn_model} is incompatible with "
-                    f"data_transformation={self.data_transformation!r}: each "
-                    "head predicts one probe's modes, but PCA coefficients "
-                    "mix probes and have no per-probe structure. Use "
-                    "weighted_norm / weighted_median_norm / norm / log_norm."
-                )
-            shared_trunk_spec = build_shared_trunk_spec(
+            architecture_options = build_architecture_options(
+                self.nn_model,
+                self.data_transformation,
                 self.vector_metadata,
                 output_dim,
                 self.model_parameters,
                 spectra=self.amplitude_prefactor_spectra,
+                embedding_dim=self.embedding_dim,
+                head_n_hidden=self.head_n_hidden,
+                trunk_skip_connection=self.trunk_skip_connection,
                 trunk_params=self.trunk_params,
-                bin_embedding=self.nn_model == "SharedTrunkEmbMLP",
             )
 
         # LINNA-style cov-weighted loss: feature-space d and C^{-1}.
@@ -2087,7 +1373,7 @@ class NNEmulator:
                 0.5 * loss_data_feat.shape[0],
             )
 
-        self.cp_nn = CosmoPowerNN(
+        self.cp_nn = network_class(self.nn_model)(
             parameters=self.model_parameters,
             modes=list(range(output_dim)),
             parameters_mean=X_mean_arr,
@@ -2100,11 +1386,7 @@ class NNEmulator:
             loss_function=self.loss_function,
             loss_data_feat=loss_data_feat,
             loss_inv_feat=loss_inv_feat,
-            bin_pair_spec=bin_pair_spec,
-            embedding_dim=self.embedding_dim,
-            shared_trunk_spec=shared_trunk_spec,
-            head_n_hidden=self.head_n_hidden,
-            trunk_skip_connection=self.trunk_skip_connection,
+            architecture_options=architecture_options,
         )
         
         # Prepare training data
@@ -2185,7 +1467,7 @@ class NNEmulator:
         logger.info(f"Loading pre-trained emulator from {filename}")
         
         # Load neural network
-        self.cp_nn = CosmoPowerNN(restore=True, restore_filename=filename)
+        self.cp_nn = load_network(filename)
         # The saved model, not the constructor default, defines the architecture.
         self.nn_model = self.cp_nn.architecture_type
         self.embedding_dim = int(getattr(self.cp_nn, "embedding_dim", self.embedding_dim))
@@ -2219,6 +1501,8 @@ class NNEmulator:
             )
             amp_state = data_transformation.get("amplitude_prefactor_state")
             if self.amplitude_prefactor_enabled and amp_state is not None:
+                from .three_by_two.amplitude_prefactor import BlockAmplitudePrefactor
+
                 self.amplitude_prefactor = BlockAmplitudePrefactor.from_state(amp_state)
             else:
                 self.amplitude_prefactor = None

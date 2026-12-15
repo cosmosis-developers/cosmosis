@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar, Union
 
 import numpy as np
 
-from .utils import SAVE_NONE, SAVE_MODEL, SAVE_ALL, mkdir
+from .utils import SAVE_NONE, SAVE_MODEL, SAVE_ALL, mkdir, parse_bool_flag
 
 logger = logging.getLogger(__name__)
 
@@ -929,8 +929,6 @@ class RoseConfigMixin:
         * ``PCA`` / ``PCA_per_bin`` (reduced feature space; LINNA cov transform
           is not implemented for PCA coefficients)
         """
-        from .three_by_two.amplitude_prefactor import parse_amplitude_prefactor
-
         ok_transforms = ("weighted_norm", "weighted_median_norm", "norm")
         pca_transforms = ("PCA", "PCA_per_bin")
 
@@ -987,7 +985,7 @@ class RoseConfigMixin:
                     "probe's modes, but PCA coefficients mix probes and have "
                     "no per-probe structure."
                 )
-            if shared_trunk and parse_amplitude_prefactor(split_raw):
+            if shared_trunk and parse_bool_flag(split_raw, "spectrum_emulators"):
                 raise ValueError(
                     f"Incompatible ROSE settings for {label}: "
                     f"nn_model={model} cannot be combined with "
@@ -999,7 +997,7 @@ class RoseConfigMixin:
             if loss != "weighted_w_cov":
                 continue
 
-            if parse_amplitude_prefactor(amp_raw):
+            if parse_bool_flag(amp_raw, "amplitude_prefactor"):
                 raise ValueError(
                     f"Incompatible ROSE settings for {label}: "
                     "loss_function=weighted_w_cov cannot be combined with "

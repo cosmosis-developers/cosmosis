@@ -122,23 +122,6 @@ def _parse_spectra_list(raw: Any) -> List[str]:
     return vals or list(DEFAULT_3X2PT_SPECTRA)
 
 
-def parse_amplitude_prefactor(raw: Any) -> bool:
-    """Parse ini / per-likelihood amplitude_prefactor value to bool."""
-    if raw is None:
-        return False
-    if isinstance(raw, bool):
-        return raw
-    s = str(raw).strip().lower()
-    if s in ("", "none", "f", "false", "0", "off", "no"):
-        return False
-    if s in ("t", "true", "1", "on", "yes", "3x2pt", "s8_3x2pt"):
-        return True
-    raise ValueError(
-        f"Unknown amplitude_prefactor value '{raw}'. "
-        "Use F/none or T/3x2pt."
-    )
-
-
 def _first_present(keys: Sequence[str], available: Sequence[str]) -> Optional[str]:
     avail = set(available)
     for k in keys:

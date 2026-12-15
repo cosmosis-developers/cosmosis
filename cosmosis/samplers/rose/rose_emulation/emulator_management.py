@@ -14,13 +14,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 
-from .utils import mkdir
-from .three_by_two.amplitude_prefactor import parse_amplitude_prefactor
-from .three_by_two.vector_blocks import (
-    slice_vector_metadata,
-    spectrum_mode_indices,
-    spectrum_model_parameters,
-)
+from .utils import mkdir, parse_bool_flag
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +176,9 @@ class RoseEmulatorManagementMixin:
         for name in self.likelihood_names:
             y = self.sample_data_vectors[name]
             n_out = y.shape[1]
-            split = parse_amplitude_prefactor(
-                self._resolve_training_setting("spectrum_emulators", name)
+            split = parse_bool_flag(
+                self._resolve_training_setting("spectrum_emulators", name),
+                "spectrum_emulators",
             )
             if split:
                 trained_emulators[name] = self._train_spectrum_emulators(
@@ -350,6 +345,11 @@ class RoseEmulatorManagementMixin:
     ):
         """Train one NNEmulator per spectrum and wrap as a composite."""
         from .three_by_two.spectrum_emulator import CompositeSpectrumEmulator
+        from .three_by_two.vector_blocks import (
+            slice_vector_metadata,
+            spectrum_mode_indices,
+            spectrum_model_parameters,
+        )
 
         metadata_all = getattr(self, "fiducial_vector_metadata", None) or {}
         metadata = metadata_all.get(name)
@@ -699,8 +699,9 @@ class RoseEmulatorManagementMixin:
         trained_item: Optional[Dict[str, Any]],
     ) -> None:
         """Rebuild / validate amplitude_prefactor after loading an NNEmulator."""
-        ini_amp = parse_amplitude_prefactor(
-            self._resolve_training_setting("amplitude_prefactor", name)
+        ini_amp = parse_bool_flag(
+            self._resolve_training_setting("amplitude_prefactor", name),
+            "amplitude_prefactor",
         )
         if emu.amplitude_prefactor_enabled and emu.amplitude_prefactor is None:
             md = trained_item or (
