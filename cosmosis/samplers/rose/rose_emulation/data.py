@@ -23,8 +23,10 @@ class PointSet:
     likes: np.ndarray
     priors: np.ndarray
     posts: np.ndarray
+
     # The emulated quantities, by likelihood name, each (n, size)
     data_vectors: Dict[str, np.ndarray]
+
     # How many of the points were added in each round
     points_per_iteration: np.ndarray
 
@@ -130,16 +132,21 @@ class Chain:
     # Physical parameters and the same samples in the prior unit cube
     theta: np.ndarray
     unit: np.ndarray
+
     # The untempered log posterior, used to rank samples
     logpost: np.ndarray
+
     # What the sampler targeted: tempering * log posterior
     tempered_logpost: np.ndarray
     tempering: float
+
     # Sample weights (zero for equal-weight samplers such as emcee)
     log_weights: np.ndarray
+
     # For the output file: the log prior and derived parameters of each sample
     priors: Sequence[float] = field(default_factory=list)
     extras: Sequence[Any] = field(default_factory=list)
+
     # Which sampler made this, and its convergence diagnostics
     sampler: str = ""
     diagnostics: Dict[str, Any] = field(default_factory=dict)

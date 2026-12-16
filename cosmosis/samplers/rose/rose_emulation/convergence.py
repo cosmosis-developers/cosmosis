@@ -9,8 +9,8 @@ diagnostics on those test points using the freshly trained emulator:
     the emulated data vectors and the true full-pipeline data vectors, plus a
     covariance-normalized residual ``|emu - truth| / sqrt(diag(C))``.
 (b) Delta chi^2 on the held-out test set, including debiased scatter metrics
-    ``MAD(Δχ² − median)``, ``std(Δχ² − median)``, ``max|Δχ² − median|``, and
-    ``frac(|Δχ² − median| < 2)``, written to ``rose_convergence.txt``.
+    ``MAD(Δχ² - median)``, ``std(Δχ² - median)``, ``max|Δχ² - median|``, and
+    ``frac(|Δχ² - median| < 2)``, written to ``rose_convergence.txt``.
     ``mad_pass`` requires ``MAD(r) <= delta_chi2_mad_threshold`` and, when
     ``delta_chi2_max_abs_r > 0``, also ``max|r| <= delta_chi2_max_abs_r``.
 (c) Optional final-stage retrain loop (``kl_convergence = T``): the test set
