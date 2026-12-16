@@ -83,6 +83,8 @@ class RoseSamplingMixin:
         autocorr = np.empty(self.emcee_samples)
         tau_all_params = np.empty([int(self.emcee_samples/100),self.ndim])
         old_tau = np.inf
+        converged = False
+        tau = np.full(self.ndim, np.nan)
 
         print("Running production...")
         # Sample up to niter steps
@@ -105,6 +107,13 @@ class RoseSamplingMixin:
 
         end_time = default_timer()
         time_sampling_s = end_time - start_time
+        # Recorded for the end-of-run summary
+        self.emcee_convergence = {
+            "converged": bool(converged),
+            "n_steps": int(emcee_sampler.iteration),
+            "tau_max": float(np.max(tau)),
+            "tempering": float(tempering),
+        }
         logger.info('tau: %s', tau_all_params)
         logger.info(f"MCMC sampling took {time_sampling_s:.1f} seconds")
         

@@ -1,0 +1,184 @@
+name: "rose"
+version: "1.0"
+parallel: parallel
+purpose: "Emulator-accelerated MCMC that trains neural networks on the fly"
+url: "https://github.com/cosmosis-developers/cosmosis"
+attribution: ["Maria Tsedrik", "Joe Zuntz"]
+cite:
+    - "In preparation"
+
+explanation: >
+    ROSE (Rapid Online Sampling Emulator) speeds up slow pipelines by
+    replacing them with neural-network emulators that it trains during the
+    run. It suits pipelines that take a second or more per sample and whose
+    theory predictions vary smoothly with the parameters, such as Boltzmann
+    codes and 3x2pt or CMB likelihoods. For a fast pipeline, use an ordinary
+    sampler instead.
+
+    Each run goes through a number of rounds ("iterations"). The first round
+    evaluates the full pipeline at a Latin hypercube of points spread over the
+    prior. ROSE then trains one emulator per likelihood, predicting that
+    likelihood's theory vector from the parameters, and samples the emulated
+    posterior with emcee. Early rounds sample a tempered (flattened)
+    posterior. Each later round evaluates the full pipeline at new points in
+    the high-posterior region of the previous chain, retrains, and samples
+    again, until the final round samples the untempered posterior. The
+    final chain is the output; intermediate chains go into separate files
+    next to it.
+
+    By default the whole pipeline is emulated. ROSE finds each likelihood
+    module from the data_vector/NAME_theory value it writes, and runs those
+    modules on the emulated theory vector. Alternatively, set
+    last_emulated_module and keys to emulate only the start of the pipeline
+    and run the rest normally.
+
+    Most runs only need the basic options, and many need none at all, since
+    the training-set and chain sizes scale with the number of varied
+    parameters. The preset option changes a group of defaults at once:
+    "fast" for a quick look, "careful" for final results, which also checks
+    the emulator against held-out pipeline evaluations and retrains if
+    needed. Explicitly set options override the preset.
+
+    Models, training sets and intermediate chains are saved in the directory
+    OUTPUT.rose_output next to the output file. A trained emulator can be
+    reused in a later run with trained_before and load_emu_filename, and
+    emulators for different likelihoods can be combined that way.
+
+    Options marked "Advanced" rarely need changing. Options marked
+    "nautilus", "NUTS" or "NumPyro" only apply when final_sampler selects
+    that sampler. Options marked "3x2pt" are extras for tomographic 3x2pt
+    data vectors. Options that say they can be set per likelihood also accept
+    a list such as "lsst:signed_log_norm desi:norm", with "default:VALUE"
+    for likelihoods not listed.
+
+installation: >
+    ROSE needs TensorFlow and scikit-learn, and emcee for sampling:
+
+    pip install "cosmosis[rose]"
+
+    ROSE does not support Keras 3 yet, so with recent TensorFlow versions
+    set the environment variable TF_USE_LEGACY_KERAS=1 before running
+    cosmosis (this uses the tf-keras package installed above).
+
+    The optional final samplers need nautilus-sampler (final_sampler =
+    nautilus), tensorflow-probability (nuts), or numpyro and jax (numpyro).
+
+params:
+    # Basic options
+    preset: "(string; default=standard) Basic. Set a group of defaults at once: fast, standard or careful"
+    iterations: "(integer; default=4) Basic. Number of rounds of training and sampling"
+    initial_size: "(integer; default=300 x number of parameters, at least 1000) Basic. Number of full-pipeline evaluations in the first round"
+    resample_size: "(integer; default=initial_size/2) Basic. Number of new full-pipeline evaluations in each later round"
+    final_sampler: "(string; default=emcee) Basic. Sampler for the final round: emcee, nautilus, nuts or numpyro"
+    save_dir: "(string; default=OUTPUT.rose_output) Basic. Directory for models, training sets and diagnostics"
+    save_output: "(string; default=all) Basic. What to keep in save_dir: all, last (final model only) or none"
+    trained_before: "(bool; default=F) Basic. Load a previously trained emulator from load_emu_filename instead of training"
+    load_emu_filename: "(string; default='') Basic. Path to a saved emulator, such as OUTPUT.rose_output/emumodel_4. Can be set per likelihood"
+    seed: "(integer; default=0) Basic. Random seed. 0 means a different seed each run"
+    last_emulated_module: "(string; default='') Basic. Emulate the pipeline only up to and including this module, and run the rest normally. Needs keys. Blank emulates the whole pipeline"
+    keys: "(string; default='') Basic. With last_emulated_module, the section.name values to emulate, separated by spaces"
+
+    # Emulation targets
+    fixed_keys: "(string; default='') Advanced. section.name values that do not vary, copied from the first evaluation into the emulated pipeline"
+    error_keys: "(string; default='') Advanced. section.name error values, one per entry in keys, used to weight the emulated values"
+    prior_module: "(string; default='') Advanced. A module computing extra priors, kept in the emulated pipeline"
+    ignore_missing_emu_params: "(bool; default=T) Advanced. When a loaded emulator does not depend on some varied parameters, ignore them instead of failing"
+
+    # emcee
+    emcee_walkers: "(integer; default=4 x number of parameters, at least 32) Advanced. Number of emcee walkers"
+    emcee_samples: "(integer; default=2000) Advanced. Maximum number of emcee steps per walker. Sampling stops earlier once the autocorrelation time converges"
+    emcee_burn: "(float; default=0.3) Advanced. Burn-in to discard: a fraction of the chain if below 1, otherwise a number of steps"
+    emcee_thin: "(integer; default=1) Advanced. Keep every this many emcee steps"
+    tempering: "(string; default=evenly spaced from 0.05 to 1) Advanced. Tempering value for each round, which must end with 1"
+
+    # Training-set construction
+    chi2_cut_off: "(float; default=1e6) Advanced. Drop training points with chi^2 above this value"
+    final_test_size: "(integer; default=0.8 x resample_size) Advanced. Number of held-out points used to test the final emulator. 0 disables the test"
+    test_credible_fraction: "(float; default=0.95) Advanced. Posterior fraction of the credible region that new training and test points come from"
+    resample_hpd_nshells: "(integer; default=4) Advanced. Number of equal-probability shells the credible region is split into when choosing new points"
+    resample_hpd_radius_quantile: "(float; default=0.95) Advanced. Quantile of each shell's points used as its boundary"
+    resample_hpd_fractions: "(string; default=automatic) Advanced. With resample_weak_params, the fraction of new points taken purely from the credible region in each later round, one value per round"
+    resample_weak_params: "(string; default='') Advanced. Parameters the data constrain weakly. Part of each new batch redraws these from the prior"
+    remove_outliers: "(bool; default=F) Advanced. Before the final training, drop early training points with much worse chi^2 than the latest ones"
+    outlier_chi2_factor: "(float; default=2.5) Advanced. With remove_outliers, drop points with chi^2 above this factor times the largest chi^2 in the latest round"
+    outlier_prune_n_early: "(integer; default=2) Advanced. With remove_outliers, the number of early rounds whose points may be dropped"
+
+    # Convergence checks
+    kl_convergence: "(bool; default=F) Advanced. Test the final emulator on the held-out points, and add points and retrain until it passes. On in the careful preset"
+    delta_chi2_mad_threshold: "(float; default=1.0) Advanced. Pass when the median absolute deviation of the held-out chi^2 errors is below this"
+    delta_chi2_max_abs_r: "(float; default=0) Advanced. Also require every held-out chi^2 error, minus the median, to be below this. 0 disables"
+    kl_max_retrain: "(integer; default=5) Advanced. Maximum number of extra retraining rounds in the convergence loop"
+    kl_extra_size: "(integer; default=resample_size) Advanced. Number of points added in each extra retraining round"
+    kl_convergence_chain: "(bool; default=F) Advanced. Also run a chain with each retrained emulator, and stop when the KL divergence from the previous chain is below kl_threshold"
+    kl_threshold: "(float; default=0.1) Advanced. KL divergence below which successive chains count as converged"
+    kl_n_samples: "(integer; default=7000) Advanced. Number of samples used to estimate the KL divergence"
+    kl_knn_k: "(integer; default=10) Advanced. Neighbour number for the nearest-neighbour KL estimate"
+    kl_knn_debias: "(bool; default=T) Advanced. Subtract the estimate's bias, measured by splitting one chain in two"
+    kl_params: "(string; default='') Advanced. Parameters used for the KL divergence. Blank means all except kl_exclude_params"
+    kl_exclude_params: "(string; default=resample_weak_params) Advanced. Parameters left out of the KL divergence. none keeps all"
+
+    # Network and training
+    n_hidden: "(string; default=512 512 512 512) Advanced. Hidden-layer widths of the network. Can be set per likelihood, as lsst:512,512,512"
+    data_transformation: "(string; default=log_norm) Advanced. Transformation of the theory vector before training: log_norm, signed_log_norm, norm, weighted_norm, weighted_median_norm, PCA or PCA_per_bin. Can be set per likelihood"
+    n_pca: "(integer; default=32) Advanced. Number of PCA components, or per bin pair for PCA_per_bin. Can be set per likelihood"
+    loss_function: "(string; default=standard) Advanced. Training loss: standard, or weighted_w_cov to weight by the data covariance. Can be set per likelihood"
+    n_cycles_per_training: "(integer; default=5) Advanced. Number of training stages, each with a smaller learning rate. Can be set per likelihood"
+    learning_rates: "(string; default=1e-2 1e-3 ...) Advanced. Learning rate for each training stage. Can be set per likelihood"
+    batch_sizes: "(string; default=32) Advanced. Batch size for each training stage, or one for all. Grows as the training set grows. Can be set per likelihood"
+    max_epochs: "(string; default=1000 per stage) Advanced. Maximum epochs for each training stage. Can be set per likelihood"
+    patience_values: "(string; default=100 per stage) Advanced. Early-stopping patience for each training stage. Can be set per likelihood"
+    gradient_accumulation_steps: "(string; default=1 per stage) Advanced. Gradient accumulation steps for each training stage. Can be set per likelihood"
+    validation_split: "(float; default=0.1) Advanced. Fraction of the training set held back for early stopping. Can be set per likelihood"
+
+    # 3x2pt extras
+    nn_model: "(string; default=MLP) 3x2pt. Network type: MLP, or for tomographic data EmbMLP, SharedTrunkMLP or SharedTrunkEmbMLP. Can be set per likelihood"
+    embedding_dim: "(integer; default=4) 3x2pt. Size of the learned bin embeddings for EmbMLP and SharedTrunkEmbMLP. Can be set per likelihood"
+    head_n_hidden: "(string; default=last two n_hidden widths) 3x2pt. Hidden-layer widths of each probe head for the shared-trunk networks"
+    trunk_skip_connection: "(bool; default=T) 3x2pt. Also pass the cosmological parameters straight to each probe head in the shared-trunk networks"
+    trunk_params: "(string; default=cosmological_parameters) 3x2pt. Parameters fed to the shared trunk"
+    amplitude_prefactor: "(bool; default=F) 3x2pt. Divide each probe's spectra by its expected amplitude scaling before training. Can be set per likelihood"
+    spectrum_emulators: "(bool; default=F) 3x2pt. Train a separate emulator for each probe. Can be set per likelihood"
+    amplitude_prefactor_spectra: "(string; default=shear_cl galaxy_shear_cl galaxy_cl) 3x2pt. Probe names in data-vector order, for older CosmoSIS versions that do not save them"
+
+    # nautilus (final_sampler = nautilus)
+    nautilus_n_live: "(integer; default=2000) nautilus. Number of live points"
+    nautilus_n_update: "(integer; default=nautilus_n_live) nautilus. Number of new points between bound updates"
+    nautilus_enlarge_per_dim: "(float; default=1.1) nautilus. Bound enlargement factor per dimension"
+    nautilus_n_points_min: "(integer; default=number of parameters + 50) nautilus. Minimum number of points before building the first bound"
+    nautilus_split_threshold: "(float; default=100.0) nautilus. Threshold for splitting bounds"
+    nautilus_n_networks: "(integer; default=4) nautilus. Number of networks per bound"
+    nautilus_n_batch: "(integer; default=100) nautilus. Number of likelihood evaluations per batch"
+    nautilus_f_live: "(float; default=0.01) nautilus. Live-set evidence fraction at which exploration stops"
+    nautilus_n_shell: "(integer; default=nautilus_n_batch) nautilus. Minimum number of points in each shell"
+    nautilus_n_eff: "(float; default=10000.0) nautilus. Target effective sample size"
+    nautilus_n_like_max: "(integer; default=no limit) nautilus. Maximum number of likelihood evaluations"
+    nautilus_discard_exploration: "(bool; default=T) nautilus. Discard points from the exploration phase"
+
+    # NUTS (final_sampler = nuts)
+    nuts_num_results: "(integer; default=2000) NUTS. Number of samples per chain"
+    nuts_num_burnin_steps: "(integer; default=1000) NUTS. Number of burn-in steps"
+    nuts_num_adaptation_steps: "(integer; default=1000) NUTS. Number of step-size and mass-matrix adaptation steps"
+    nuts_num_chains: "(integer; default=1) NUTS. Number of chains"
+    nuts_step_size: "(float; default=0.05) NUTS. Initial step size"
+    nuts_use_fixed_step_size: "(bool; default=F) NUTS. Use nuts_fixed_step_size with no adaptation"
+    nuts_fixed_step_size: "(float; default=0.3) NUTS. Step size when nuts_use_fixed_step_size is set"
+    nuts_max_tree_depth: "(integer; default=12) NUTS. Maximum tree depth. Lower it if sampling is slow"
+    nuts_max_energy_diff: "(float; default=1000.0) NUTS. Energy change counted as a divergence"
+    nuts_target_accept_prob: "(float; default=0.8) NUTS. Target acceptance probability"
+    nuts_mass_matrix: "(string; default=diagonal) NUTS. Mass matrix: none, diagonal (adapted) or dense (from the previous chain)"
+    nuts_sample_unit_space: "(bool; default=T) NUTS. Sample in the unit cube rather than the physical parameters"
+    nuts_pilot_chain: "(string; default='') NUTS. Chain file used for the starting point and mass matrix when trained_before is set"
+    nuts_unrolled_leapfrog_steps: "(integer; default=1) NUTS. Leapfrog steps compiled into one operation"
+    nuts_parallel_iterations: "(integer; default=10) NUTS. TensorFlow parallel iterations for building the tree"
+    nuts_progress_interval: "(integer; default=100) NUTS. Steps per progress-bar update. 0 disables the bar"
+
+    # NumPyro (final_sampler = numpyro)
+    numpyro_num_warmup: "(integer; default=1000) NumPyro. Number of warm-up steps"
+    numpyro_num_samples: "(integer; default=2000) NumPyro. Number of samples per chain"
+    numpyro_num_chains: "(integer; default=4) NumPyro. Number of chains"
+    numpyro_target_accept_prob: "(float; default=0.8) NumPyro. Target acceptance probability"
+    numpyro_max_tree_depth: "(integer; default=10) NumPyro. Maximum tree depth"
+    numpyro_sample_unit_space: "(bool; default=T) NumPyro. Sample in the unit cube rather than the physical parameters"
+    numpyro_progress_bar: "(bool; default=T) NumPyro. Show a progress bar"
+    numpyro_chain_method: "(string; default=parallel) NumPyro. How to run several chains: parallel, sequential or vectorized"
+    numpyro_pilot_chain: "(string; default=nuts_pilot_chain) NumPyro. Chain file used for the starting point and mass matrix when trained_before is set"

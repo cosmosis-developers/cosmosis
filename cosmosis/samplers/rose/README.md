@@ -2,28 +2,16 @@
 
 **ROSE** (Rapid Online Sampling Emulator) is an emulator-accelerated MCMC sampler for CosmoSIS that uses neural networks to speed up cosmological parameter estimation by 10–1000×.
 
-## Quick Start
+## Quick start
 
-1. **Edit your pipeline ini file:**
-   ```ini
-   [runtime]
-   sampler = rose
-   ```
+Set `sampler = rose` in the `[runtime]` section of your parameter file. Most runs need no `[rose]` options; `preset = fast` gives a quick look and `preset = careful` a more thorough run.
 
-2. **Add ROSE options** (optional; defaults often suffice):
-   ```ini
-   [rose]
-   # e.g. keys, last_emulated_module, n_training, etc.
-   ```
-
-3. **Run your analysis:**
-   ```bash
-   cosmosis your_pipeline.ini
-   ```
+All options are listed and explained in `sampler.yaml`, which generates the sampler's page in the CosmoSIS documentation.
 
 ## What's in this directory
 
 - `README.md` - This file
+- `sampler.yaml` - Description and options, used for the documentation
 - `rose_sampler.py` - Main sampler implementation
 - `rose_emulation/` - Everything else used by the sampler:
   - `config.py` - Configuration handling
@@ -43,20 +31,3 @@
     - `pca_per_bin.py` - `data_transformation = PCA_per_bin`
     - `spectrum_emulator.py` - `spectrum_emulators = T`
     - `vector_blocks.py` - Splitting a 3x2pt data vector into probes and bin pairs
-
-
-## Need help?
-
-1. **Check the module docstrings** in `rose_sampler.py` and the mixin modules for options and behaviour.
-2. **Look at example pipelines** in the cosmosis-standard-library that use `sampler = rose`.
-3. **Inspect diagnostic outputs** in your run directory.
-4. **Post issues** with your configuration and error messages.
-
-## Key features
-
-- ⚡ **10-1000x speedup** for slow cosmological pipelines
-- 🧠 **Neural network emulation** with iterative training
-- 🔄 **Adaptive sampling** that improves the emulator over time
-- 💾 **Reusable emulators** for parameter studies
-- 📊 **Built-in diagnostics** to monitor emulator quality
-- 🔧 **Full CosmoSIS integration** with all standard features

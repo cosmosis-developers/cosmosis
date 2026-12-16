@@ -777,6 +777,12 @@ class RoseConvergenceMixin:
             ess=min(ess_all, ess_sel),
             tempering=1.0,
         )
+        # Recorded for the end-of-run summary
+        self.last_emulator_kl = {
+            "version": int(emu_version),
+            "kl": float(kl_iw_sel),
+            "ess": float(min(ess_all, ess_sel)),
+        }
         logger.info(
             "Passive IW KL for %s vs %s: all=%.4g, sel=%.4g (ESS~%.0f)",
             self._emu_version_tag(emu_version),

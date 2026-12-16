@@ -151,6 +151,85 @@ def _parse_number_list_setting(
     return _parse_number_list(raw, value_type, default=default)
 
 
+# Defaults changed by ``preset``. Options set explicitly in the ini file
+# always win. Callables are evaluated with the number of varied parameters.
+# ``standard`` is the plain defaults.
+ROSE_PRESETS: Dict[str, Dict[str, Any]] = {
+    # Quick look: smaller networks, fewer rounds and shorter training.
+    "fast": {
+        "iterations": 3,
+        "initial_size": lambda ndim: max(500, 150 * ndim),
+        "n_hidden": "128 128 128",
+        "n_cycles_per_training": "3",
+        "patience_values": "30 30 30",
+        "max_epochs": "300 300 300",
+    },
+    "standard": {},
+    # Publication runs: more rounds and training points, longer chains, and
+    # the held-out-test convergence loop switched on.
+    "careful": {
+        "iterations": 5,
+        "initial_size": lambda ndim: max(2000, 500 * ndim),
+        "emcee_samples": 5000,
+        "kl_convergence": True,
+    },
+}
+
+
+# Python packages ROSE needs: import name -> pip package name
+REQUIRED_PACKAGES = {
+    "tensorflow": "tensorflow",
+    "sklearn": "scikit-learn",
+    "emcee": "emcee",
+    "tqdm": "tqdm",
+}
+# Extra packages needed by each final_sampler choice
+FINAL_SAMPLER_PACKAGES = {
+    "emcee": {},
+    "nautilus": {"nautilus": "nautilus-sampler"},
+    "nuts": {"tensorflow_probability": "tensorflow-probability"},
+    "numpyro": {"numpyro": "numpyro", "jax": "jax"},
+}
+
+
+def _missing_packages(packages: Dict[str, str]) -> List[str]:
+    """pip names of the packages in ``packages`` that cannot be imported."""
+    import importlib.util
+    return [pip for name, pip in packages.items()
+            if importlib.util.find_spec(name) is None]
+
+
+def check_rose_dependencies() -> None:
+    """Fail with one clear message if ROSE's required packages are missing."""
+    missing = _missing_packages(REQUIRED_PACKAGES)
+    if missing:
+        raise ImportError(
+            "The ROSE sampler needs these Python packages, which are not "
+            f"installed: {', '.join(missing)}. Install them with "
+            "pip install \"cosmosis[rose]\""
+        )
+    import tensorflow as tf
+    keras_version = str(getattr(tf.keras, "__version__", "2"))
+    if int(keras_version.split(".")[0]) >= 3:
+        raise ImportError(
+            f"TensorFlow is using Keras {keras_version}, which ROSE does not "
+            "support yet. Install the tf-keras package (pip install tf-keras) "
+            "and set the environment variable TF_USE_LEGACY_KERAS=1 before "
+            "running cosmosis."
+        )
+
+
+def check_final_sampler_dependencies(final_sampler: str) -> None:
+    """Fail with one clear message if final_sampler's packages are missing."""
+    missing = _missing_packages(FINAL_SAMPLER_PACKAGES[final_sampler])
+    if missing:
+        raise ImportError(
+            f"final_sampler = {final_sampler} needs these Python packages, "
+            f"which are not installed: {', '.join(missing)}. Install them "
+            f"with pip install {' '.join(missing)}"
+        )
+
+
 def _setting_values(setting: Any) -> list:
     """Return the list of concrete values inside a setting.
 
@@ -164,6 +243,20 @@ def _setting_values(setting: Any) -> list:
 
 class RoseConfigMixin:
     """Mixin class providing configuration methods for RoseSampler."""
+
+    def _configure_preset(self) -> None:
+        """Read ``preset``, which changes the defaults of a group of options."""
+        self.preset = self.read_ini_choices(
+            "preset", str, list(ROSE_PRESETS), "standard"
+        )
+        self._preset_values = ROSE_PRESETS[self.preset]
+        if self._preset_values:
+            logger.info(f"Using the '{self.preset}' preset")
+
+    def _preset_default(self, name: str, fallback: Any) -> Any:
+        """The default for option ``name``: the preset's value if it sets one."""
+        value = getattr(self, "_preset_values", {}).get(name, fallback)
+        return value(self.ndim) if callable(value) else value
     
     def _configure_output_saving(self) -> None:
         """Configure output saving options."""
@@ -174,7 +267,7 @@ class RoseConfigMixin:
             self.save_dir = self.read_ini("save_dir", str, "")
 
         if self.save_dir:
-            save_output = self.read_ini_choices("save_output", str, ["", "all", "last", "none"], "")
+            save_output = self.read_ini_choices("save_output", str, ["", "all", "last", "none"], "all")
             if save_output == "" or save_output == "none":
                 self.save_output = SAVE_NONE
             elif save_output == "last":
@@ -189,14 +282,13 @@ class RoseConfigMixin:
                                "should be 'last', 'all', 'none' or empty")
         else:
             self.save_output = SAVE_NONE
-            # Set a default directory for model saving (even when not saving outputs)
-            # This is needed because train_emulator always needs a model_filename
+            # Models still need a directory during the run (train_emulator
+            # always writes a model file), so use a fresh temporary one.
             import tempfile
-            import os
-            self.save_dir = os.path.join(tempfile.gettempdir(), "rose_emulator")
-            mkdir(self.save_dir)
-            logger.warning("No outputs will be saved (save_output not specified), "
-                         f"but models will be saved to temporary directory: {self.save_dir}")
+            self.save_dir = tempfile.mkdtemp(prefix="rose_emulator_")
+            logger.warning("The output has no file name, so ROSE outputs will not "
+                           "be kept; set save_dir to keep them. Models are written "
+                           f"to the temporary directory {self.save_dir}")
     
     def _configure_training_parameters(self) -> None:
         """Configure neural network training parameters.
@@ -213,9 +305,15 @@ class RoseConfigMixin:
         Values are for the first training iteration; later iterations scale every
         entry by ``n_train / n_train_first`` as the training set grows.
         """
-        self.max_iterations = self.read_ini("iterations", int, 4)
-        self.initial_size = self.read_ini("initial_size", int, 9600)
-        self.resample_size = self.read_ini("resample_size", int, 4800)
+        self.max_iterations = self.read_ini("iterations", int, self._preset_default("iterations", 4))
+        # Training-set sizes scale with the number of varied parameters.
+        self.initial_size = self.read_ini(
+            "initial_size", int,
+            self._preset_default("initial_size", max(1000, 300 * self.ndim)),
+        )
+        self.resample_size = self.read_ini(
+            "resample_size", int, self.initial_size // 2
+        )
         self.chi2_cut_off = self.read_ini("chi2_cut_off", float, 1e6)
         # Number of test points collected once, in the last training iteration,
         # from the 1-sigma or 2-sigma (credible) region of the one-before-last MCMC chain.
@@ -287,7 +385,9 @@ class RoseConfigMixin:
         # untempered final_sampler chain; Jeffreys KL on kl_params vs the
         # previous chain can stop the loop when < kl_threshold.
         # Passive IW KL (all + selected) is logged to rose_kl.txt only.
-        self.kl_convergence = self.read_ini("kl_convergence", bool, False)
+        self.kl_convergence = self.read_ini(
+            "kl_convergence", bool, self._preset_default("kl_convergence", False)
+        )
         self.kl_convergence_chain = self.read_ini("kl_convergence_chain", bool, False)
         self.kl_threshold = self.read_ini("kl_threshold", float, 0.1)
         self.kl_max_retrain = self.read_ini("kl_max_retrain", int, 5)
@@ -363,7 +463,10 @@ class RoseConfigMixin:
             )
 
         self.n_cycles_per_training = _parse_per_likelihood(
-            self.read_ini("n_cycles_per_training", str, "5"), int
+            self.read_ini(
+                "n_cycles_per_training", str,
+                self._preset_default("n_cycles_per_training", "5"),
+            ), int
         )
         # Per-stage batch sizes for the *first* training iteration. A single
         # value (default 32) is broadcast to every training cycle; otherwise
@@ -397,10 +500,14 @@ class RoseConfigMixin:
             self.read_ini("gradient_accumulation_steps", str, ""), int
         )
         self.patience_values = _parse_number_list_setting(
-            self.read_ini("patience_values", str, ""), int
+            self.read_ini(
+                "patience_values", str, self._preset_default("patience_values", "")
+            ), int
         )
         self.max_epochs = _parse_number_list_setting(
-            self.read_ini("max_epochs", str, ""), int
+            self.read_ini(
+                "max_epochs", str, self._preset_default("max_epochs", "")
+            ), int
         )
         
         # Validate training parameters
@@ -499,8 +606,14 @@ class RoseConfigMixin:
 
     def _configure_mcmc_parameters(self) -> None:
         """Configure MCMC sampling parameters."""
-        self.emcee_walkers = self.read_ini("emcee_walkers", int)
-        self.emcee_samples = self.read_ini("emcee_samples", int)
+        # emcee needs an even number of walkers, at least 2*ndim.
+        default_walkers = max(32, 4 * self.ndim)
+        self.emcee_walkers = self.read_ini("emcee_walkers", int, default_walkers)
+        # Maximum steps per walker; sampling stops earlier once the
+        # autocorrelation time has converged.
+        self.emcee_samples = self.read_ini(
+            "emcee_samples", int, self._preset_default("emcee_samples", 2000)
+        )
         self.emcee_burn = self.read_ini("emcee_burn", float, 0.3)
         self.emcee_thin = self.read_ini("emcee_thin", int, 1)
         
@@ -872,6 +985,7 @@ class RoseConfigMixin:
             )
         available_final_samplers = ["emcee", "nautilus", "nuts", "numpyro"]
         self.final_sampler = self.read_ini_choices("final_sampler", str, available_final_samplers, "emcee")
+        check_final_sampler_dependencies(self.final_sampler)
 
         # Nautilus configuration for final iteration
         if self.final_sampler == "nautilus":
@@ -897,7 +1011,9 @@ class RoseConfigMixin:
         # Per-likelihood: ``n_hidden = lsst:512,512,512 desi_bao:256,256,256,256``.
         # Defaults to four layers of 512 (the previous hard-coded ROSE layout).
         self.n_hidden = _parse_number_list_setting(
-            self.read_ini("n_hidden", str, "512 512 512 512"), int
+            self.read_ini(
+                "n_hidden", str, self._preset_default("n_hidden", "512 512 512 512")
+            ), int
         )
         for widths in _setting_values(self.n_hidden):
             if not widths or any(n < 1 for n in widths):
