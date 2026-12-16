@@ -190,7 +190,9 @@ class RoseSamplingMixin:
             n_batch=self.nautilus_n_batch,
             seed=self.seed,
             filepath=resume_filepath,
-            resume=True,
+            # Never resume: a status file left by an earlier run belongs to
+            # a different emulator.
+            resume=False,
             pool=self.pool,
             blobs_dtype=float
         )
@@ -1851,11 +1853,10 @@ class RoseSamplingMixin:
         self._finalize_chain_output_file(tempering, logp, nautilus_weights=False)
         logger.info(f"Generated {len(self.chain)} NUTS samples")
 
-    def _archive_and_reset_chain_file(self, suffix: str) -> None:
-        """Copy the chain written so far to ``<output base><suffix><ext>``,
-        then rewind the main output file so the next chain replaces it.
+    def _copy_chain_file(self, suffix: str) -> None:
+        """Copy the chain written so far to ``<output base><suffix><ext>``.
 
-        Output formats without a file on disk (e.g. in-memory) are just reset.
+        Output formats without a file on disk (e.g. in-memory) are skipped.
         """
         out = self.output
         base = getattr(out, "filename_base", None)
@@ -1865,7 +1866,27 @@ class RoseSamplingMixin:
             # The text output writes nothing until the first sample arrives
             if os.path.exists(main_file) and os.path.getsize(main_file) > 0:
                 shutil.copyfile(main_file, base + suffix + out.FILE_EXTENSION)
-        out.reset_to_chain_start()
+
+    def _archive_and_reset_chain_file(self, suffix: str) -> None:
+        """Copy the chain written so far to ``<output base><suffix><ext>``,
+        then rewind the main output file so the next chain replaces it.
+        """
+        self._copy_chain_file(suffix)
+        self.output.reset_to_chain_start()
+
+    def copy_finished_tempered_chain(self) -> None:
+        """Save the tempered chain of the round just finished under its
+        archive name.
+
+        Normally that happens when the next chain starts. Doing it at the end
+        of the round as well means a resumed run, which starts a new main
+        output file, does not lose it.
+        """
+        if self.save_output == SAVE_ALL and 0 < self.iterations < self.max_iterations:
+            self._copy_chain_file(
+                f"_tempering_{self.tempering[self.iterations - 1]}"
+                f"_iteration_{self.iterations}"
+            )
 
     def _begin_chain_output_file(self) -> None:
         """Archive/reset the CosmoSIS output file before writing a new chain.

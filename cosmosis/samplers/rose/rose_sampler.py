@@ -29,6 +29,13 @@ from .rose_emulation.sampling import RoseSamplingMixin
 from .rose_emulation.convergence import RoseConvergenceMixin
 from .rose_emulation import utils as utils_module
 from .rose_emulation.summary import write_run_summary
+from .rose_emulation.checkpoint import (
+    save_checkpoint,
+    load_checkpoint,
+    EVALUATED,
+    COMPLETE,
+)
+from .rose_emulation.utils import SAVE_ALL
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -67,6 +74,9 @@ class RoseSampler(
     """
     
     parallel_output = False
+    # CosmoSIS passes [runtime] resume through to [rose] resume, and ROSE
+    # resumes from its own checkpoint (see rose_emulation/checkpoint.py).
+    internal_resume = True
     sampler_outputs = [("prior", float), ("tempered_post", float), ("post", float)]
 
     def config(self) -> None:
@@ -139,6 +149,12 @@ class RoseSampler(
         
         # Let the module-level functions sent to pool workers find this sampler
         utils_module.set_sampler(self)
+
+        # Resume from a checkpoint (written when save_output = all)
+        self._round_evaluated = False
+        self.resume_run = self.read_ini("resume", bool, False)
+        if self.resume_run and not self.trained_before:
+            load_checkpoint(self)
         
         logger.info(f"RoseSampler configured with {self.ndim} parameters, "
                    f"{self.max_iterations} iterations, initial training size {self.initial_size}")
@@ -166,13 +182,20 @@ class RoseSampler(
         else:
             # Normal training workflow: time training set generation
             t0 = time.perf_counter()
-            if self.iterations == 0:
-                # First iteration: setup and initial training
+            if self.emu_pipeline is None:
+                # First round, or the first round after resuming
                 self.compute_fiducial_setup_emu_pipeline()
-                self.generate_initial_sample()
+            if self._round_evaluated:
+                # Resumed after this round's pipeline evaluations
+                logger.info("Using this round's training points from the checkpoint")
+                self._round_evaluated = False
             else:
-                # Subsequent iterations: update training set
-                self.generate_updated_sample()
+                if self.iterations == 0:
+                    self.generate_initial_sample()
+                else:
+                    self.generate_updated_sample()
+                if self.save_output == SAVE_ALL:
+                    save_checkpoint(self, EVALUATED)
             time_training_set_s = time.perf_counter() - t0
 
             # Train emulator
@@ -243,6 +266,9 @@ class RoseSampler(
 
         if self.is_converged():
             write_run_summary(self)
+        elif self.save_output == SAVE_ALL and not self.trained_before:
+            self.copy_finished_tempered_chain()
+            save_checkpoint(self, COMPLETE)
 
     def _append_timing_row(
         self,

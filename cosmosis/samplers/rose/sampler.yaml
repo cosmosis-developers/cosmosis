@@ -75,6 +75,7 @@ params:
     trained_before: "(bool; default=F) Basic. Load a previously trained emulator from load_emu_filename instead of training"
     load_emu_filename: "(string; default='') Basic. Path to a saved emulator, such as OUTPUT.rose_output/emumodel_4. Can be set per likelihood"
     seed: "(integer; default=0) Basic. Random seed. 0 means a different seed each run"
+    resume: "(bool; default=F) Basic. Resume an interrupted run from the checkpoint in save_dir, written when save_output = all. resume = T in [runtime] also sets this. Full-pipeline evaluations are never repeated, but the round that was interrupted retrains its emulator"
     last_emulated_module: "(string; default='') Basic. Emulate the pipeline only up to and including this module, and run the rest normally. Needs keys. Blank emulates the whole pipeline"
     keys: "(string; default='') Basic. With last_emulated_module, the section.name values to emulate, separated by spaces"
 
