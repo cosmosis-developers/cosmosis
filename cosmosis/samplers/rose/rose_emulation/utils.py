@@ -272,14 +272,20 @@ def log_probability_function_nautilus(p, model_path=None):
         # Convert other types to scalar
         return log_prob, float(blobs)
 
-def nuts_chain_worker(task: dict) -> dict:
-    """Picklable MPI worker: run one NUTS chain on this process.
+def import_jax():
+    """Import JAX without disturbing NumPy's global random state.
 
-    Uses the global RoseSampler (set in ``RoseSampler.config``) and loads the
-    emulator from disk via :func:`_ensure_emulator`, matching the emcee path.
-    ``task`` must be a plain dict of numpy / Python scalars (picklable).
+    The first ``import jax`` in a process draws from NumPy's global random
+    generator, which ROSE uses for its training sets and network training.
+    Without this, results would depend on when JAX happened to be imported,
+    and a resumed run would not match an uninterrupted one. Call this before
+    any lazy import of jax, optax or numpyro.
     """
-    return get_sampler(task.get("model_path"))._execute_one_nuts_chain(task)
+    state = np.random.get_state()
+    try:
+        import jax  # noqa: F401
+    finally:
+        np.random.set_state(state)
 
 
 def prior_transform(p, model_path=None):

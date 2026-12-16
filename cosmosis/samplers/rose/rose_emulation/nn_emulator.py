@@ -6,12 +6,10 @@ supporting Multi-Layer Perceptron (MLP) architecture.
 The emulators can be trained on cosmological data vectors and used for fast
 predictions during parameter estimation.
 
-Key Features:
-- Data preprocessing with normalization and PCA
-- GPU/CPU support with automatic device detection
-- Comprehensive training with cooling schedules and early stopping
-- Model saving/loading with full state preservation
-- Extensive logging and diagnostics
+Each network's forward pass is written once, as a function of its parameters,
+its input and an array module: ``numpy`` for ordinary predictions (in float64,
+with no compilation step), or ``jax.numpy`` for training and for gradients in
+the NUTS sampler. Training uses JAX and optax.
 
 Authors: CosmoSIS Team
 License: BSD 2-Clause
@@ -20,69 +18,109 @@ License: BSD 2-Clause
 import os
 import logging
 from typing import Dict, List, Tuple, Optional, Any, Union
-import warnings
 
 import numpy as np
-import tensorflow as tf
 from sklearn.decomposition import IncrementalPCA
 import scipy
 import scipy.stats
 
-from .utils import SIGNED_LOG_NORM_TRANSFORM_SCALE, parse_bool_flag
+from .utils import SIGNED_LOG_NORM_TRANSFORM_SCALE, import_jax, parse_bool_flag
 # Configure logging
 logger = logging.getLogger(__name__)
 
-# Set TensorFlow data type
-DTYPE = tf.float32
+# Network parameters are stored and trained in single precision
+DTYPE = np.float32
 
-# Configure TensorFlow logging
-tf.get_logger().setLevel('ERROR')
-warnings.filterwarnings('ignore', category=FutureWarning)
+# Version of the saved network format. Version 2 is the first JAX version;
+# networks saved by the TensorFlow versions of ROSE need retraining.
+NETWORK_FORMAT_VERSION = 2
 
 # Value for the signed log norm transform
 # optimised for 3x2pt with C_ell ~1e-11-1e-9
 s = SIGNED_LOG_NORM_TRANSFORM_SCALE
 
-# Device detection with better error handling
-def get_device() -> str:
-    """Detect and return the best available compute device.
-    
-    Returns:
-        Device string ('gpu:0' or 'cpu')
+
+def activation(x, alpha, beta, xp=np):
+    """The CosmoPower activation, with learnable ``alpha`` and ``beta``.
+
+    ``(beta + (1 - beta) * sigmoid(alpha * x)) * x``
     """
-    try:
-        if tf.test.is_gpu_available():
-            # Check if GPU is actually usable
-            with tf.device('/gpu:0'):
-                test = tf.constant([1.0])
-                _ = tf.square(test)
-            print("GPU detected and verified - using GPU acceleration")
-            return 'gpu:0'
-    except Exception as e:
-        print(f"GPU detection failed: {e}")
-    
-    print("Using CPU for computations")
-    return 'cpu'
-
-DEVICE = get_device()
+    sigmoid_part = 1.0 / (1.0 + xp.exp(-alpha * x))
+    return (beta + (1.0 - beta) * sigmoid_part) * x
 
 
+def dense_block(h, W, b, alphas, betas, xp=np):
+    """Run one stack of dense layers.
 
-class CosmoPowerNN(tf.keras.Model):
+    Layers past ``len(alphas)`` are linear, so a block with one fewer
+    activation than layers ends in a linear output layer.
+    """
+    for i in range(len(W)):
+        h = h @ W[i] + b[i]
+        if i < len(alphas):
+            h = activation(h, alphas[i], betas[i], xp)
+    return h
+
+
+def random_dense_block(widths: List[int], activate_last: bool = False) -> Dict[str, list]:
+    """Initial weights for a dense block with the given layer widths.
+
+    Weights are drawn from NumPy's global random state, so seeding NumPy makes
+    training reproducible.
+    """
+    n_layers = len(widths) - 1
+    n_activated = n_layers if activate_last else n_layers - 1
+    return {
+        "W": [np.random.normal(0.0, 1e-3, (widths[i], widths[i + 1])).astype(DTYPE)
+              for i in range(n_layers)],
+        "b": [np.zeros(widths[i + 1], dtype=DTYPE) for i in range(n_layers)],
+        "alphas": [np.random.normal(size=widths[i + 1]).astype(DTYPE)
+                   for i in range(n_activated)],
+        "betas": [np.random.normal(size=widths[i + 1]).astype(DTYPE)
+                  for i in range(n_activated)],
+    }
+
+
+def dense_block_size(widths: List[int], activate_last: bool = False) -> int:
+    """Number of parameters in a dense block."""
+    n_layers = len(widths) - 1
+    n_activated = n_layers if activate_last else n_layers - 1
+    total = sum(widths[i] * widths[i + 1] + widths[i + 1] for i in range(n_layers))
+    return total + sum(2 * widths[i + 1] for i in range(n_activated))
+
+
+def tree_map(fn, tree):
+    """Apply ``fn`` to every array in nested dicts and lists of arrays.
+
+    A NumPy-only version of ``jax.tree_util.tree_map``, so that loading and
+    using a saved network does not need JAX.
+    """
+    if isinstance(tree, dict):
+        return {k: tree_map(fn, v) for k, v in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return [tree_map(fn, v) for v in tree]
+    return fn(tree)
+
+
+class CosmoPowerNN:
     """Main neural network model for cosmological emulation.
-    
+
     This class implements the plain MLP architecture for emulating
     cosmological calculations. It handles data preprocessing, training,
     and prediction with comprehensive error handling and logging.
 
+    The trainable parameters are held in ``self.params``, nested dicts and
+    lists of NumPy arrays (``W``, ``b``, ``alphas``, ``betas`` for the MLP).
+    Training converts them to JAX arrays and back.
+
     The 3x2pt architectures (EmbMLP, SharedTrunkMLP, SharedTrunkEmbMLP)
     are subclasses in ``three_by_two/networks.py`` that override the
-    architecture hooks: ``_configure_architecture``, ``_build_network``,
-    ``_core_tf``, ``_core_np``, ``update_emulator_parameters``,
-    ``restore_emulator_parameters``, ``_architecture_save_entries``,
+    architecture hooks: ``_configure_architecture``, ``_build_network``
+    (which sets the layer layout and returns initial parameters), ``_core``,
+    ``_architecture_save_entries``,
     ``_restore_architecture`` and ``_print_architecture_summary``.
     Use :func:`network_class` or :func:`load_network` to get the right one.
-    
+
     Args:
         parameters: List of parameter names
         modes: List of mode/feature names
@@ -93,14 +131,12 @@ class CosmoPowerNN(tf.keras.Model):
         n_hidden: Hidden layer sizes for MLP architecture
         restore: Whether to restore from saved model
         restore_filename: Filename for model restoration
-        trainable: Whether model parameters are trainable
-        optimizer: TensorFlow optimizer to use
         verbose: Whether to print detailed information
         architecture_type: 'MLP', 'EmbMLP', 'SharedTrunkMLP' or 'SharedTrunkEmbMLP'
         architecture_options: Extra options for the 3x2pt architectures,
             passed to ``_configure_architecture``
     """
-    
+
     def __init__(self,
                  parameters: Optional[List[str]] = None,
                  modes: Optional[List[str]] = None,
@@ -111,27 +147,20 @@ class CosmoPowerNN(tf.keras.Model):
                  n_hidden: List[int] = [512, 512, 512],
                  restore: bool = False,
                  restore_filename: Optional[str] = None,
-                 trainable: bool = True,
-                 optimizer: Optional[tf.keras.optimizers.Optimizer] = None,
                  verbose: bool = False,
                  architecture_type: str = "MLP",
                  loss_function: str = "standard",
                  loss_data_feat: Optional[np.ndarray] = None,
                  loss_inv_feat: Optional[np.ndarray] = None,
-                 architecture_options: Optional[Dict[str, Any]] = None,
-                 **kwargs):
-        
-        super(CosmoPowerNN, self).__init__(**kwargs)
-        
+                 architecture_options: Optional[Dict[str, Any]] = None):
+
         self.architecture_type = architecture_type
         self._configure_architecture(**(architecture_options or {}))
         self.verbose = verbose
         self.loss_data_feat = None
         self.loss_inv_feat = None
         self.n_loss_modes = None
-        if loss_function == "standard":
-            self.compute_loss = self.compute_loss_standard
-        elif loss_function == "weighted_w_cov":
+        if loss_function == "weighted_w_cov":
             # Match linna.util.Auxilleryfunc / Loss_fn (github.com/chto/linna):
             # compare NN vs M in *feature* space with C^{-1} transformed to that
             # space; floor χ²(M,d) at 0.5 * n_modes.
@@ -148,38 +177,26 @@ class CosmoPowerNN(tf.keras.Model):
                     f"d={d_feat.shape}, inv={ic_feat.shape}"
                 )
             self.n_loss_modes = int(d_feat.shape[0])
-            self.loss_data_feat = tf.constant(d_feat, dtype=DTYPE)
-            self.loss_inv_feat = tf.constant(ic_feat, dtype=DTYPE)
-            self.compute_loss = self.compute_loss_weighted_w_cov
-        else:
+            self.loss_data_feat = d_feat.astype(DTYPE)
+            self.loss_inv_feat = ic_feat.astype(DTYPE)
+        elif loss_function != "standard":
             raise ValueError(f"Unknown loss_function type: {loss_function}")
         self.loss_function = loss_function
-        # Handle model restoration
+
         if restore:
             if not restore_filename:
                 raise ValueError("restore_filename must be provided when restore=True")
             self.restore(restore_filename)
+            # Sets the layer layout; the restored weights replace the
+            # random initial ones.
+            self._build_network()
         else:
-            # Initialize from parameters
             self._initialize_from_parameters(
                 parameters, modes, parameters_mean, parameters_std,
                 features_mean, features_std, n_hidden
             )
-        
-        # Set up normalization constants
-        self._setup_normalization_constants()
-        
-        # Build network architecture
-        self._build_network(trainable)
-        
-        # If we restored from file, assign loaded weights to Variables
-        if restore:
-            self.restore_emulator_parameters()
-        
-        # Set up optimizer
-        self.optimizer = optimizer or tf.keras.optimizers.Adam()
-        
-        # Print initialization info
+            self.params = self._build_network()
+
         if self.verbose:
             self._print_initialization_info()
 
@@ -194,33 +211,18 @@ class CosmoPowerNN(tf.keras.Model):
         """Initialize model from provided parameters."""
         if not parameters:
             raise ValueError("parameters must be provided when not restoring")
-        
+
         self.parameters = parameters
         self.n_parameters = len(self.parameters)
         self.modes = modes or list(range(len(features_mean))) if features_mean is not None else []
         self.n_modes = len(self.modes)
         self.n_hidden = n_hidden
-        
+
         # Store normalization parameters
         self.parameters_mean_ = parameters_mean
         self.parameters_std_ = parameters_std
         self.features_mean_ = features_mean
         self.features_std_ = features_std
-
-    def _setup_normalization_constants(self) -> None:
-        """Set up TensorFlow constants for normalization."""
-        self.parameters_mean = tf.constant(
-            self.parameters_mean_, dtype=DTYPE, name='parameters_mean'
-        )
-        self.parameters_std = tf.constant(
-            self.parameters_std_, dtype=DTYPE, name='parameters_std'
-        )
-        self.features_mean = tf.constant(
-            self.features_mean_, dtype=DTYPE, name='features_mean'
-        )
-        self.features_std = tf.constant(
-            self.features_std_, dtype=DTYPE, name='features_std'
-        )
 
     def _configure_architecture(self, **options: Any) -> None:
         """Store architecture-specific options; the plain MLP has none."""
@@ -230,159 +232,57 @@ class CosmoPowerNN(tf.keras.Model):
                 f"{sorted(options)}"
             )
 
-    def _build_network(self, trainable: bool) -> None:
-        """Build MLP architecture with custom activation functions."""
-        # Architecture definition
-        self.architecture = [self.n_parameters] + self.n_hidden + [self.n_modes]
+    def _build_network(self) -> Dict[str, Any]:
+        """Set the MLP layer layout and return random initial parameters."""
+        self.architecture = [self.n_parameters] + list(self.n_hidden) + [self.n_modes]
         self.n_layers = len(self.architecture) - 1
-        self._create_dense_variables(trainable)
-
-    def _create_dense_variables(self, trainable: bool) -> None:
-        """Allocate dense weights/biases and activation parameters."""
-        # Initialize weights and biases
-        self.W, self.b, self.alphas, self.betas = [], [], [], []
-        
-        for i in range(self.n_layers):
-            self.W.append(tf.Variable(
-                tf.random.normal([self.architecture[i], self.architecture[i+1]], 0., 1e-3),
-                name=f"W_{i}",
-                trainable=trainable
-            ))
-            self.b.append(tf.Variable(
-                tf.zeros([self.architecture[i+1]]),
-                name=f"b_{i}",
-                trainable=trainable
-            ))
-
-        
-        # Activation function parameters (for all layers except output)
-        for i in range(self.n_layers - 1):
-            self.alphas.append(tf.Variable(
-                tf.random.normal([self.architecture[i+1]]),
-                name=f"alphas_{i}",
-                trainable=trainable
-            ))
-            self.betas.append(tf.Variable(
-                tf.random.normal([self.architecture[i+1]]),
-                name=f"betas_{i}",
-                trainable=trainable
-            ))
-
-
+        return random_dense_block(self.architecture)
 
     def _print_initialization_info(self) -> None:
         """Print model initialization information."""
         info_str = (
-            f"\\nInitialized {self.architecture_type} model\\n"
-            f"Mapping {self.n_parameters} input parameters to {self.n_modes} output modes\\n"
-            f"Using {len(self.n_hidden)} hidden layers with {self.n_hidden} nodes\\n"
+            f"\nInitialized {self.architecture_type} model\n"
+            f"Mapping {self.n_parameters} input parameters to {self.n_modes} output modes\n"
+            f"Using {len(self.n_hidden)} hidden layers with {self.n_hidden} nodes\n"
         )
         logger.info(info_str)
 
-    def activation(self, x: tf.Tensor, alpha: tf.Tensor, beta: tf.Tensor) -> tf.Tensor:
-        """Custom activation function with learnable parameters.
-        
-        This implements a parameterized activation function that can adapt
-        during training to better fit the data.
-        
-        Args:
-            x: Input tensor
-            alpha: Scale parameter
-            beta: Shift parameter
-            
-        Returns:
-            Activated tensor
-        """
-        sigmoid_part = tf.sigmoid(alpha * x)
-        return (beta + (1.0 - beta) * sigmoid_part) * x
-
-    def _dense_stack_tf(self, h: tf.Tensor) -> tf.Tensor:
-        """Run the shared dense trunk (hidden layers + linear output)."""
-        for i in range(self.n_layers - 1):
-            linear_out = tf.matmul(h, self.W[i]) + self.b[i]
-            h = self.activation(linear_out, self.alphas[i], self.betas[i])
-        return tf.matmul(h, self.W[-1]) + self.b[-1]
-
-    def _core_tf(self, x: tf.Tensor) -> tf.Tensor:
+    def _core(self, params: Dict[str, Any], x, xp=np):
         """Network body: normalized parameters to normalized features."""
-        return self._dense_stack_tf(x)
+        return dense_block(x, params["W"], params["b"],
+                           params["alphas"], params["betas"], xp)
 
-    def predictions_normalized_tf(self, x: tf.Tensor) -> tf.Tensor:
-        """Forward pass from already-normalized parameters to features.
+    def forward(self, x, params: Optional[Dict[str, Any]] = None, xp=np):
+        """Network output for parameters ``x`` (batch, n_parameters).
 
-        Split out from :meth:`predictions_tf` so the NUTS autodiff path can
-        share one implementation per architecture.
+        ``x`` has already been normalized by :class:`NNEmulator`; this
+        applies the network's own input and output scalings too. Use
+        ``xp=jax.numpy`` to differentiate through it.
         """
-        output = self._core_tf(x)
-
-        # Denormalize output
-        return output * self.features_std + self.features_mean
-
-    @tf.function
-    def predictions_tf(self, parameters_tensor: tf.Tensor) -> tf.Tensor:
-        """TensorFlow forward pass for predictions.
-        
-        Args:
-            parameters_tensor: Input parameters tensor
-            
-        Returns:
-            Predicted features tensor
-        """
-        # Normalize inputs
-        x = (parameters_tensor - self.parameters_mean) / self.parameters_std
-        return self.predictions_normalized_tf(x)
-
-    def forward_pass_np(self, parameters_arr: np.ndarray) -> np.ndarray:
-        """NumPy forward pass for CPU predictions.
-        
-        This method provides a NumPy-only forward pass for cases where
-        TensorFlow operations are not needed or desired.
-        
-        Args:
-            parameters_arr: Input parameters array
-            
-        Returns:
-            Predicted features array
-        """
-        # Normalize inputs
-        x = (parameters_arr - self.parameters_mean_) / self.parameters_std_
-
-        output = self._core_np(x)
-
-        # Denormalize and return
+        if params is None:
+            params = self.params
+        x = (x - self.parameters_mean_) / self.parameters_std_
+        output = self._core(params, x, xp)
         return output * self.features_std_ + self.features_mean_
-
-    def _core_np(self, x: np.ndarray) -> np.ndarray:
-        """NumPy equivalent of :meth:`_core_tf`."""
-        return self._dense_stack_np(x)
-
-    def _dense_stack_np(self, h: np.ndarray) -> np.ndarray:
-        """NumPy equivalent of :meth:`_dense_stack_tf`."""
-        for i in range(self.n_layers - 1):
-            linear_out = np.dot(h, self.W_[i]) + self.b_[i]
-            sigmoid_part = 1.0 / (1.0 + np.exp(-self.alphas_[i] * linear_out))
-            h = (self.betas_[i] + (1.0 - self.betas_[i]) * sigmoid_part) * linear_out
-
-        return np.dot(h, self.W_[-1]) + self.b_[-1]
 
     def predictions_np(self, parameters_dict: Dict[str, np.ndarray]) -> np.ndarray:
         """Make predictions using NumPy forward pass.
-        
+
         Args:
             parameters_dict: Dictionary mapping parameter names to values
-            
+
         Returns:
             Predicted features array
         """
         parameters_arr = self.dict_to_ordered_arr_np(parameters_dict)
-        return self.forward_pass_np(parameters_arr)
+        return self.forward(parameters_arr)
 
     def dict_to_ordered_arr_np(self, input_dict: Dict[str, np.ndarray]) -> np.ndarray:
         """Convert parameter dictionary to ordered array.
-        
+
         Args:
             input_dict: Dictionary of parameter values
-            
+
         Returns:
             Ordered parameter array
         """
@@ -391,122 +291,28 @@ class CosmoPowerNN(tf.keras.Model):
         else:
             return np.stack([input_dict[k] for k in input_dict], axis=1)
 
-    def update_emulator_parameters(self) -> None:
-        """Snapshot current TF Variables into NumPy arrays (W_, b_, …).
+    def _loss(self, params, x, y, xp):
+        """Training loss for a batch: RMSE, or the LINNA covariance-weighted loss."""
+        predictions = self.forward(x, params, xp)
+        if self.loss_function == "standard":
+            return xp.sqrt(xp.mean((predictions - y) ** 2))
 
-        Used as the early-stopping checkpoint: call when validation loss
-        improves so :meth:`restore_emulator_parameters` can roll back later.
-        """
-        self.emulator_parameters = {
-            "W": [w.numpy() for w in self.W],
-            "b": [b.numpy() for b in self.b],
-            "alphas": [a.numpy() for a in self.alphas],
-            "betas": [b.numpy() for b in self.betas],
-        }
-        # Also store as individual arrays for NumPy forward pass
-        self.W_ = [w.numpy() for w in self.W]
-        self.b_ = [b.numpy() for b in self.b]
-        self.alphas_ = [a.numpy() for a in self.alphas]
-        self.betas_ = [b.numpy() for b in self.betas]
-
-    def restore_emulator_parameters(self) -> None:
-        """Load the last ``update_emulator_parameters`` snapshot into TF Variables."""
-        if not hasattr(self, "W_") or self.W_ is None:
-            logger.warning("No emulator parameter snapshot to restore")
-            return
-        for i in range(len(self.W_)):
-            self.W[i].assign(self.W_[i])
-            self.b[i].assign(self.b_[i])
-        for i in range(len(self.alphas_)):
-            self.alphas[i].assign(self.alphas_[i])
-            self.betas[i].assign(self.betas_[i])
-
-    @tf.function
-    def compute_loss_standard(self, training_parameters: tf.Tensor, training_features: tf.Tensor) -> tf.Tensor:
-        """Compute training loss (RMSE).
-        
-        Args:
-            training_parameters: Parameter tensor
-            training_features: Target features tensor
-            
-        Returns:
-            Root mean squared error loss
-        """
-        predictions = self.predictions_tf(training_parameters)
-        return tf.sqrt(tf.reduce_mean(tf.square(predictions - training_features)))
-
-    @tf.function
-    def compute_loss_weighted_w_cov(self, training_parameters: tf.Tensor, training_features: tf.Tensor) -> tf.Tensor:
-        """LINNA cov-weighted loss (To et al. 2022; ``linna.util.Auxilleryfunc``).
-
-        Follows https://github.com/chto/linna exactly:
-
-        - ``y_pred`` / ``y_target`` live in **NN feature space** (after
-          ``y→y/σ`` and z-score / median–MAD), not physical space.
-        - ``C^{-1}`` is the inverse of the covariance transformed into that
-          same feature space.
-        - ``Loss = mean[ χ²(M,NN) / χ²(M,d) ]`` with
-          ``χ²(M,d) ← max(χ²(M,d), 0.5 * n_modes)``.
-
-        Args:
-            training_parameters: Parameter tensor (NNEmulator-normalized space)
-            training_features: Target features already in feature space
-
-        Returns:
-            Batch-mean LINNA loss
-        """
-        # Network output is already in feature space (same as training_features).
-        y_pred = self.predictions_tf(training_parameters)
-        y_target = training_features
-        # (M - NN) and (M - d) — same ordering as LINNA Auxilleryfunc.
-        delta_m_nn = y_target - y_pred
-        delta_m_d = y_target - self.loss_data_feat
-        chisq_mnn = tf.einsum(
-            "bi,ij,bj->b", delta_m_nn, self.loss_inv_feat, delta_m_nn
-        )
-        chisq_md = tf.einsum(
-            "bi,ij,bj->b", delta_m_d, self.loss_inv_feat, delta_m_d
-        )
-        floor = tf.constant(0.5 * float(self.n_loss_modes), dtype=DTYPE)
-        chisq_md = tf.maximum(chisq_md, floor)
-        ratio = chisq_mnn / chisq_md
+        # LINNA cov-weighted loss (To et al. 2022; ``linna.util.Auxilleryfunc``),
+        # following https://github.com/chto/linna exactly:
+        # - predictions and targets live in NN feature space (after y→y/σ and
+        #   z-score / median–MAD), not physical space.
+        # - C^{-1} is the inverse of the covariance transformed into that space.
+        # - Loss = mean[ χ²(M,NN) / χ²(M,d) ] with
+        #   χ²(M,d) ← max(χ²(M,d), 0.5 * n_modes).
+        delta_m_nn = y - predictions
+        delta_m_d = y - self.loss_data_feat
+        chisq_mnn = xp.einsum("bi,ij,bj->b", delta_m_nn, self.loss_inv_feat, delta_m_nn)
+        chisq_md = xp.einsum("bi,ij,bj->b", delta_m_d, self.loss_inv_feat, delta_m_d)
+        chisq_md = xp.maximum(chisq_md, 0.5 * float(self.n_loss_modes))
         # Cap per-sample ratio so a single outlier cannot blow up Adam steps
         # (common with lr=1e-2 on the LINNA χ²-ratio loss).
-        ratio = tf.minimum(ratio, tf.constant(1.0e4, dtype=DTYPE))
-        return tf.reduce_mean(ratio)
-
-    @tf.function
-    def compute_loss_and_gradients(self, training_parameters: tf.Tensor, training_features: tf.Tensor) -> Tuple[tf.Tensor, List[tf.Tensor]]:
-        """Compute loss and gradients for training step.
-        
-        Args:
-            training_parameters: Parameter tensor
-            training_features: Target features tensor
-            
-        Returns:
-            Tuple of (loss, gradients)
-        """
-        with tf.GradientTape() as tape:
-            loss = self.compute_loss(training_parameters, training_features)
-        gradients = tape.gradient(loss, self.trainable_variables)
-        return loss, gradients
-
-
-    def training_step(self, training_parameters: tf.Tensor, training_features: tf.Tensor) -> tf.Tensor:
-        """Perform one training step.
-        
-        Args:
-            training_parameters: Parameter tensor
-            training_features: Target features tensor
-            
-        Returns:
-            Training loss for this step
-        """
-        loss, gradients = self.compute_loss_and_gradients(training_parameters, training_features)
-        # Clip grads: LINNA χ²-ratio loss can spike and destroy weights at high lr.
-        gradients, _ = tf.clip_by_global_norm(gradients, 5.0)
-        self.optimizer.apply_gradients(zip(gradients, self.trainable_variables))
-        return loss
+        ratio = xp.minimum(chisq_mnn / chisq_md, 1.0e4)
+        return xp.mean(ratio)
 
     def train(self,
               training_parameters: Dict[str, np.ndarray],
@@ -519,13 +325,13 @@ class CosmoPowerNN(tf.keras.Model):
               patience_values: List[int] = [100, 100, 100, 100, 100],
               max_epochs: List[int] = [1000, 1000, 1000, 1000, 1000]) -> None:
         """Train the neural network with cooling schedule and early stopping.
-        
+
         This method implements a comprehensive training procedure with:
-        - Multiple learning rate stages
-        - Early stopping based on validation loss
+        - Multiple learning rate stages, sharing one Adam optimizer state
+        - Early stopping based on validation loss, keeping the best weights
         - Automatic model saving
         - Detailed progress tracking
-        
+
         Args:
             training_parameters: Dictionary of training parameters
             training_features: Training target features
@@ -537,6 +343,11 @@ class CosmoPowerNN(tf.keras.Model):
             patience_values: Early stopping patience for each stage
             max_epochs: Maximum epochs for each training stage
         """
+        import_jax()
+        import jax
+        import jax.numpy as jnp
+        import optax
+
         # Validate input arguments
         arg_lengths = [len(learning_rates), len(batch_sizes), len(gradient_accumulation_steps),
                       len(patience_values), len(max_epochs)]
@@ -552,157 +363,145 @@ class CosmoPowerNN(tf.keras.Model):
             logger.info(f"Patience values: {patience_values}")
             logger.info(f"Max epochs: {max_epochs}")
 
-        # Convert parameters dictionary to array and normalize
+        # Convert parameters dictionary to array and compute the network's
+        # own normalization from the training set
         training_parameters_arr = self.dict_to_ordered_arr_np(training_parameters)
-        
-        # Compute normalization statistics
-        self.parameters_mean = np.mean(training_parameters_arr, axis=0)
-        self.parameters_std = np.std(training_parameters_arr, axis=0)
-        self.features_mean = np.mean(training_features, axis=0)
-        self.features_std = np.std(training_features, axis=0)
-        
-        # Store as numpy arrays for later use
-        self.parameters_mean_ = self.parameters_mean.copy()
-        self.parameters_std_ = self.parameters_std.copy()
-        self.features_mean_ = self.features_mean.copy()
-        self.features_std_ = self.features_std.copy()
-        
-        # Update TensorFlow constants
-        self._setup_normalization_constants()
-        
-        # Convert to TensorFlow tensors
-        training_parameters_tf = tf.convert_to_tensor(training_parameters_arr, dtype=DTYPE)
-        training_features_tf = tf.convert_to_tensor(training_features, dtype=DTYPE)
-        
-        # Training/validation split
-        n_samples = training_parameters_tf.shape[0]
+        self.parameters_mean_ = np.mean(training_parameters_arr, axis=0)
+        self.parameters_std_ = np.std(training_parameters_arr, axis=0)
+        self.features_mean_ = np.mean(training_features, axis=0)
+        self.features_std_ = np.std(training_features, axis=0)
+
+        X_all = np.asarray(training_parameters_arr, dtype=DTYPE)
+        Y_all = np.asarray(training_features, dtype=DTYPE)
+        n_samples = X_all.shape[0]
         n_validation = int(n_samples * validation_split)
         n_training = n_samples - n_validation
-        
-        diagnostics = {}
-        
-        # Training loop with cooling schedule
-        with tf.device(DEVICE):
-            for stage in range(len(learning_rates)):
-                logger.info(f"Training stage {stage + 1}/{len(learning_rates)}: "
-                           f"lr={learning_rates[stage]}, batch_size={batch_sizes[stage]}")
-                
-                # Set learning rate
-                self.optimizer.learning_rate = learning_rates[stage]
-                
-                # Create random training/validation split
-                indices = tf.random.shuffle(tf.range(n_samples))
-                train_indices = indices[:n_training]
-                val_indices = indices[n_training:]
-                
-                # Create training dataset
-                train_params = tf.gather(training_parameters_tf, train_indices)
-                train_features = tf.gather(training_features_tf, train_indices)
-                train_dataset = tf.data.Dataset.from_tensor_slices((train_params, train_features))
-                train_dataset = train_dataset.shuffle(n_training).batch(batch_sizes[stage])
-                
-                # Validation data
-                val_params = tf.gather(training_parameters_tf, val_indices)
-                val_features = tf.gather(training_features_tf, val_indices)
-                
-                # Initialize tracking variables
-                best_val_loss = np.inf
-                patience_counter = 0
-                stage_diagnostics = {
-                    'epochs': [],
-                    'training_loss': [],
-                    'validation_loss': []
-                }
-                
-                # Training epochs
-                for epoch in range(max_epochs[stage]):
-                    # Training step
-                    epoch_train_losses = []
-                    for batch_params, batch_features in train_dataset:
-                        batch_loss = self.training_step(batch_params, batch_features)
-                        epoch_train_losses.append(batch_loss.numpy())
-                    
-                    avg_train_loss = np.mean(epoch_train_losses)
-                    
-                    # Validation step
-                    val_loss = self.compute_loss(val_params, val_features).numpy()
-                    
-                    # Record diagnostics
-                    stage_diagnostics['epochs'].append(epoch)
-                    stage_diagnostics['training_loss'].append(avg_train_loss)
-                    stage_diagnostics['validation_loss'].append(val_loss)
-                    
-                    # Early stopping check
-                    if val_loss < best_val_loss:
-                        best_val_loss = val_loss
-                        patience_counter = 0
-                        # Save best model
-                        self.update_emulator_parameters()
-                    # Custom stopping condition
-                    #TODO: Make this a parameter
-                    #elif best_val_loss < 5e-4:
-                    #    best_val_loss = val_loss
-                    #    patience_counter = 0
-                    #    # Save best model
-                    #    self.update_emulator_parameters()   
-                    else:
-                        patience_counter += 1
-                    
-                    # Log progress every 10 epochs
-                    if epoch % 10 == 0 or patience_counter >= patience_values[stage]:
-                        logger.info(f"Epoch {epoch}: train_loss={avg_train_loss:.6f}, "
-                                  f"val_loss={val_loss:.6f}, best_val={best_val_loss:.6f}")
 
-                    
-                    # Early stopping
-                    if patience_counter >= patience_values[stage]:
-                        logger.info(f"Early stopping at epoch {epoch} (patience={patience_values[stage]})")
-                        break
-                
-                # Roll back to best validation weights (critical if loss exploded).
-                self.restore_emulator_parameters()
-                restored_val = float(self.compute_loss(val_params, val_features).numpy())
-                # Store stage diagnostics
-                diagnostics[f'learning_cycle_{stage}'] = stage_diagnostics
-                logger.info(
-                    f"Stage {stage + 1} completed. Best validation loss: {best_val_loss:.6f} "
-                    f"(restored weights → val_loss={restored_val:.6f})"
-                )
-        
-        # Ensure TF Variables match the best snapshot before writing to disk.
-        self.restore_emulator_parameters()
-        # Final model save
+        def loss_fn(params, x, y):
+            return self._loss(params, x, y, jnp)
+
+        # Adam with Keras's default epsilon. Gradients are clipped because the
+        # LINNA χ²-ratio loss can spike and destroy weights at high learning rates.
+        optimizer = optax.chain(
+            optax.clip_by_global_norm(5.0),
+            optax.inject_hyperparams(optax.adam)(learning_rate=learning_rates[0], eps=1e-7),
+        )
+
+        @jax.jit
+        def train_step(params, opt_state, x, y):
+            loss, grads = jax.value_and_grad(loss_fn)(params, x, y)
+            updates, opt_state = optimizer.update(grads, opt_state, params)
+            return optax.apply_updates(params, updates), opt_state, loss
+
+        validation_loss = jax.jit(loss_fn)
+
+        params = jax.tree_util.tree_map(jnp.asarray, self.params)
+        opt_state = optimizer.init(params)
+        best_params = params
+        diagnostics = {}
+
+        # Training loop with cooling schedule
+        for stage in range(len(learning_rates)):
+            logger.info(f"Training stage {stage + 1}/{len(learning_rates)}: "
+                       f"lr={learning_rates[stage]}, batch_size={batch_sizes[stage]}")
+
+            # Set learning rate, keeping the Adam moment estimates
+            opt_state[1].hyperparams["learning_rate"] = jnp.asarray(learning_rates[stage])
+
+            # Create random training/validation split
+            indices = np.random.permutation(n_samples)
+            train_indices = indices[:n_training]
+            val_x = X_all[indices[n_training:]]
+            val_y = Y_all[indices[n_training:]]
+            batch_size = int(batch_sizes[stage])
+
+            # Initialize tracking variables
+            best_val_loss = np.inf
+            patience_counter = 0
+            stage_diagnostics = {
+                'epochs': [],
+                'training_loss': [],
+                'validation_loss': []
+            }
+
+            # Training epochs
+            for epoch in range(max_epochs[stage]):
+                # Training steps over shuffled batches
+                order = np.random.permutation(train_indices)
+                epoch_train_losses = []
+                for start in range(0, n_training, batch_size):
+                    batch = order[start:start + batch_size]
+                    params, opt_state, batch_loss = train_step(
+                        params, opt_state, X_all[batch], Y_all[batch]
+                    )
+                    epoch_train_losses.append(batch_loss)
+
+                avg_train_loss = float(np.mean(jnp.stack(epoch_train_losses)))
+
+                # Validation step
+                val_loss = float(validation_loss(params, val_x, val_y))
+
+                # Record diagnostics
+                stage_diagnostics['epochs'].append(epoch)
+                stage_diagnostics['training_loss'].append(avg_train_loss)
+                stage_diagnostics['validation_loss'].append(val_loss)
+
+                # Early stopping check: keep the best weights so far
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    patience_counter = 0
+                    best_params = params
+                else:
+                    patience_counter += 1
+
+                # Log progress every 10 epochs
+                if epoch % 10 == 0 or patience_counter >= patience_values[stage]:
+                    logger.info(f"Epoch {epoch}: train_loss={avg_train_loss:.6f}, "
+                              f"val_loss={val_loss:.6f}, best_val={best_val_loss:.6f}")
+
+                # Early stopping
+                if patience_counter >= patience_values[stage]:
+                    logger.info(f"Early stopping at epoch {epoch} (patience={patience_values[stage]})")
+                    break
+
+            # Roll back to best validation weights (critical if loss exploded).
+            params = best_params
+            restored_val = float(validation_loss(params, val_x, val_y))
+            diagnostics[f'learning_cycle_{stage}'] = stage_diagnostics
+            logger.info(
+                f"Stage {stage + 1} completed. Best validation loss: {best_val_loss:.6f} "
+                f"(restored weights → val_loss={restored_val:.6f})"
+            )
+
+        self.params = tree_map(np.asarray, jax.device_get(best_params))
         self.save(filename_saved_model, diagnostics)
         logger.info(f"Training completed. Final model saved to {filename_saved_model}")
-        
+
         # Print model summary
         if self.verbose:
             self.summary()
 
     def save(self, filename: str, diagnostics: Dict[str, Any]) -> None:
         """Save model parameters and diagnostics.
-        
+
         Args:
             filename: Base filename for saving (without extension)
             diagnostics: Training diagnostics to save
         """
-
-        # First, update emulator parameters to extract current weights
-        self.update_emulator_parameters()
-        
         save_dict = {
+            "format_version": NETWORK_FORMAT_VERSION,
             "architecture_type": self.architecture_type,
             "diagnostics": diagnostics,
-            "parameters_mean": self.parameters_mean_.tolist(),
-            "parameters_std": self.parameters_std_.tolist(),
-            "features_mean": self.features_mean_.tolist(),
-            "features_std": self.features_std_.tolist(),
+            "parameters_mean": np.asarray(self.parameters_mean_),
+            "parameters_std": np.asarray(self.parameters_std_),
+            "features_mean": np.asarray(self.features_mean_),
+            "features_std": np.asarray(self.features_std_),
             "parameters": self.parameters,
             "modes": self.modes,
             "loss_function": self.loss_function,
-            "n_hidden": getattr(self, 'n_hidden', [])
+            "n_hidden": list(getattr(self, 'n_hidden', [])),
+            "weights": self.params,
         }
-        
         save_dict.update(self._architecture_save_entries())
 
         # Save main model file
@@ -710,80 +509,75 @@ class CosmoPowerNN(tf.keras.Model):
         logger.info(f"Model saved to {filename}.npz")
 
     def _architecture_save_entries(self) -> Dict[str, Any]:
-        """Weights and architecture-specific entries for the saved model."""
-        # Use the extracted numpy weights (W_, b_, etc.) instead of TF variables
-        return {
-            "weights": {
-                "W": [w.tolist() for w in self.W_],
-                "b": [b.tolist() for b in self.b_],
-                "alphas": [a.tolist() for a in self.alphas_],
-                "betas": [b.tolist() for b in self.betas_]
-            }
-        }
+        """Architecture-specific entries for the saved model; none for the MLP."""
+        return {}
 
     def restore(self, filename: str) -> None:
         """Load pre-trained model from file.
-        
+
         Args:
             filename: Filename to load from (with or without .npz extension)
         """
         # Handle filename with or without extension
         if not filename.endswith('.npz'):
             filename += '.npz'
-        
+
         if not os.path.exists(filename):
             raise FileNotFoundError(f"Model file not found: {filename}")
-        
-        # Load model data
-        data = np.load(filename, allow_pickle=True)
-        
-        # Restore basic attributes
-        self.architecture_type = str(data["architecture_type"])
-        if network_class(self.architecture_type) is not type(self):
-            raise ValueError(
-                f"{filename} holds a {self.architecture_type} network; "
-                "restore it with load_network()"
-            )
-        self.loss_function = str(data["loss_function"])
-        self.parameters_mean_ = np.array(data["parameters_mean"])
-        self.parameters_std_ = np.array(data["parameters_std"])
-        self.features_mean_ = np.array(data["features_mean"])
-        self.features_std_ = np.array(data["features_std"])
-        
-        # Restore model-specific attributes
-        if "parameters" in data:
-            self.parameters = list(data["parameters"])
-            self.n_parameters = len(self.parameters)
-        if "modes" in data:
-            self.modes = list(data["modes"])
-            self.n_modes = len(self.modes)
-        if "n_hidden" in data:
-            self.n_hidden = list(data["n_hidden"])
-        
-        if "weights" not in data:
-            raise ValueError(f"No weights found in saved model {filename}")
-        self._restore_architecture(data)
-        
+
+        with np.load(filename, allow_pickle=True) as data:
+            version = int(data["format_version"]) if "format_version" in data else 1
+            if version != NETWORK_FORMAT_VERSION:
+                raise ValueError(
+                    f"{filename} was saved by a different version of ROSE "
+                    f"(network format {version}, expected {NETWORK_FORMAT_VERSION}). "
+                    "Networks saved by the TensorFlow versions of ROSE cannot "
+                    "be loaded; train the emulator again."
+                )
+            # Restore basic attributes
+            self.architecture_type = str(data["architecture_type"])
+            if network_class(self.architecture_type) is not type(self):
+                raise ValueError(
+                    f"{filename} holds a {self.architecture_type} network; "
+                    "restore it with load_network()"
+                )
+            self.loss_function = str(data["loss_function"])
+            self.parameters_mean_ = np.array(data["parameters_mean"])
+            self.parameters_std_ = np.array(data["parameters_std"])
+            self.features_mean_ = np.array(data["features_mean"])
+            self.features_std_ = np.array(data["features_std"])
+
+            # Restore model-specific attributes
+            if "parameters" in data:
+                self.parameters = list(data["parameters"])
+                self.n_parameters = len(self.parameters)
+            if "modes" in data:
+                self.modes = list(data["modes"])
+                self.n_modes = len(self.modes)
+            if "n_hidden" in data:
+                self.n_hidden = [int(n) for n in data["n_hidden"]]
+
+            if "weights" not in data:
+                raise ValueError(f"No weights found in saved model {filename}")
+            self.params = tree_map(lambda a: np.asarray(a, dtype=DTYPE),
+                                   data["weights"].item())
+            self._restore_architecture(data)
+
         logger.info(f"Model restored from {filename} with architecture: {self.architecture_type}")
-            
 
     def _restore_architecture(self, data: Any) -> None:
-        """Read the weights and architecture-specific entries of a saved model."""
-        weights = data["weights"].item()
-        self.W_ = [np.array(w) for w in weights["W"]]
-        self.b_ = [np.array(b) for b in weights["b"]]
-        self.alphas_ = [np.array(a) for a in weights["alphas"]]
-        self.betas_ = [np.array(b) for b in weights["betas"]]
+        """Read architecture-specific entries of a saved model; none for the MLP."""
+        pass
 
     def summary(self) -> None:
         """Print detailed model summary."""
-        print("\\n" + "="*60)
+        print("\n" + "="*60)
         print(f" CosmoPower Model Summary ({self.architecture_type})")
         print("="*60)
-        
+
         self._print_architecture_summary()
-        
-        print("="*60 + "\\n")
+
+        print("="*60 + "\n")
 
     def _print_architecture_summary(self) -> None:
         """Print MLP-specific summary."""
@@ -796,23 +590,21 @@ class CosmoPowerNN(tf.keras.Model):
         input_dim = self.architecture[0]
         for i in range(self.n_layers):
             output_dim = self.architecture[i + 1]
-            
+
             # Weight and bias parameters
-            w_params = input_dim * output_dim
-            b_params = output_dim
-            layer_params = w_params + b_params
+            layer_params = input_dim * output_dim + output_dim
             total_params += layer_params
-            
+
             print(f"Dense_{i:<20} ({output_dim:>3},){'':<10} {layer_params:>10}")
-            
+
             # Activation parameters (for hidden layers)
-            if i < len(self.alphas):
+            if i < self.n_layers - 1:
                 activation_params = 2 * output_dim  # alphas + betas
                 total_params += activation_params
                 print(f"Activation_{i:<15} ({output_dim:>3},){'':<10} {activation_params:>10}")
-            
+
             input_dim = output_dim
-        
+
         print("-" * 50)
         print(f"Total params: {total_params:,}")
         print(f"Trainable params: {total_params:,}")
@@ -1107,7 +899,6 @@ class NNEmulator:
         
         return (pca_data - self.y_mean) / self.y_std
 
-    @tf.autograph.experimental.do_not_convert
     def _linna_feature_space_loss_arrays(self) -> Tuple[np.ndarray, np.ndarray]:
         """Build ``d`` and ``C^{-1}`` in NN feature space (LINNA ``Auxilleryfunc``).
 
@@ -1170,19 +961,20 @@ class NNEmulator:
         inv_feat = scale[:, None] * ic * scale[None, :]
         return d_feat.astype(np.float64), inv_feat.astype(np.float64)
 
-    def backtransform(self, model_datavector: np.ndarray) -> np.ndarray:
+    def backtransform(self, model_datavector, xp=np):
         """Transform predictions back to original space.
-        
+
         Args:
             model_datavector: Transformed predictions
-            
+            xp: Array module; ``jax.numpy`` to differentiate through this
+
         Returns:
             Predictions in original data space
         """
         if self.data_transformation == 'log_norm':
             return 10 ** model_datavector
         elif self.data_transformation == 'signed_log_norm':
-            return np.sign(model_datavector) * s * (10.0 ** np.abs(model_datavector) - 1.)
+            return xp.sign(model_datavector) * s * (10.0 ** xp.abs(model_datavector) - 1.)
         elif self.data_transformation == 'norm':
             return model_datavector
         elif self._is_weighted_norm_family(self.data_transformation):
@@ -1193,48 +985,13 @@ class NNEmulator:
             return model_datavector * self.cov_sigma
         elif self.data_transformation == 'PCA':
             # Reverse PCA transformation
-            pca_reconstructed = np.dot(model_datavector, self.pca_transform_matrix)
+            pca_reconstructed = model_datavector @ self.pca_transform_matrix
             return pca_reconstructed * self.features_std + self.features_mean
         elif self.data_transformation == 'PCA_per_bin':
             from .three_by_two.pca_per_bin import pca_per_bin_backtransform
-            return pca_per_bin_backtransform(self, model_datavector)
+            return pca_per_bin_backtransform(self, model_datavector, xp)
         else:
             raise ValueError(f"Unknown data transformation: {self.data_transformation}")
-
-    def backtransform_tf(self, pred_intermediate: "tf.Tensor", dtype=None) -> "tf.Tensor":
-        """TensorFlow inverse of ``data_transformation`` (for autodiff / NUTS)."""
-        if dtype is None:
-            dtype = DTYPE
-        if self.data_transformation == 'log_norm':
-            return tf.pow(10.0, pred_intermediate)
-        if self.data_transformation == 'signed_log_norm':
-            return tf.sign(pred_intermediate) * tf.multiply(
-                s, tf.subtract(tf.pow(10.0, tf.abs(pred_intermediate)), 1.0)
-            )
-        if self.data_transformation == 'norm':
-            return pred_intermediate
-        if self._is_weighted_norm_family(self.data_transformation):
-            if self.cov_sigma is None:
-                raise RuntimeError(
-                    f"{self.data_transformation} TF backtransform requires cov_sigma"
-                )
-            return pred_intermediate * tf.constant(self.cov_sigma, dtype=dtype)
-        if self.data_transformation == 'PCA':
-            pca_matrix_tf = tf.constant(self.pca_transform_matrix, dtype=dtype)
-            features_std_tf = tf.constant(self.features_std, dtype=dtype)
-            features_mean_tf = tf.constant(self.features_mean, dtype=dtype)
-            # Support both (n_comp,) and (batch, n_comp)
-            if len(pred_intermediate.shape) == 1:
-                pca_reconstructed = tf.matmul(
-                    tf.expand_dims(pred_intermediate, 0), pca_matrix_tf
-                )[0]
-            else:
-                pca_reconstructed = tf.matmul(pred_intermediate, pca_matrix_tf)
-            return pca_reconstructed * features_std_tf + features_mean_tf
-        if self.data_transformation == 'PCA_per_bin':
-            from .three_by_two.pca_per_bin import pca_per_bin_backtransform_tf
-            return pca_per_bin_backtransform_tf(self, pred_intermediate, dtype=dtype)
-        return pred_intermediate
 
     def train(self,
               X: Dict[str, np.ndarray],
@@ -1394,18 +1151,17 @@ class NNEmulator:
         
         
         # Train the model
-        with tf.device(DEVICE):
-            self.cp_nn.train(
-                training_parameters=X_train,
-                training_features=y_train,
-                filename_saved_model=model_filename,
-                validation_split=test_split,
-                learning_rates=learning_rates,
-                batch_sizes=batch_sizes,
-                gradient_accumulation_steps=gradient_accumulation_steps,
-                patience_values=patience_values,
-                max_epochs=max_epochs
-            )
+        self.cp_nn.train(
+            training_parameters=X_train,
+            training_features=y_train,
+            filename_saved_model=model_filename,
+            validation_split=test_split,
+            learning_rates=learning_rates,
+            batch_sizes=batch_sizes,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            patience_values=patience_values,
+            max_epochs=max_epochs
+        )
         
         # Save additional attributes
         self._save_attributes(model_filename)
@@ -1580,12 +1336,39 @@ class NNEmulator:
         # Undo block-wise amplitude prefactor
         if self.amplitude_prefactor is not None:
             y_pred = self.amplitude_prefactor.multiply(X, y_pred)
-        
+
+        return y_pred
+
+    def predict_vector(self, params, param_names: List[str], xp=np):
+        """Predict the theory vector for one parameter vector.
+
+        The same calculation as :meth:`predict`, but ``params`` is a 1D array
+        whose entries are named by ``param_names`` (it may hold parameters
+        the emulator does not use). With ``xp=jax.numpy`` the result can be
+        differentiated; this is what the NUTS sampler uses.
+        """
+        if not self.trained:
+            raise RuntimeError("Emulator must be trained before making predictions")
+        missing = [p for p in self.model_parameters if p not in param_names]
+        if missing:
+            raise ValueError(f"Emulator parameters not supplied: {missing}")
+        index = np.array([param_names.index(p) for p in self.model_parameters])
+        X_mean = np.array([self.X_mean[key] for key in self.model_parameters])
+        X_std = np.array([self.X_std[key] for key in self.model_parameters])
+        x = (params[index] - X_mean) / X_std
+        y_pred = self.cp_nn.forward(x[None, :], xp=xp)[0]
+        y_pred = y_pred * self.y_std + self.y_mean
+        y_pred = self.backtransform(y_pred, xp)
+        if self.amplitude_prefactor is not None:
+            name_index = {p: i for i, p in enumerate(param_names)}
+            y_pred = y_pred * self.amplitude_prefactor.factors_vector(
+                params, name_index, xp
+            )
         return y_pred
 
     def summary(self) -> None:
         """Print emulator summary."""
-        print("\\n" + "="*60)
+        print("\n" + "="*60)
         print(" NNEmulator Summary")
         print("="*60)
         print(f"Parameters: {len(self.model_parameters)}")
@@ -1603,7 +1386,7 @@ class NNEmulator:
         print(f"Trained: {self.trained}")
         
         if self.trained and hasattr(self, 'cp_nn'):
-            print("\\nUnderlying Neural Network:")
+            print("\nUnderlying Neural Network:")
             self.cp_nn.summary()
         
-        print("="*60 + "\\n")
+        print("="*60 + "\n")

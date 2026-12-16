@@ -105,6 +105,20 @@ class CompositeSpectrumEmulator:
             out[:, idx] = pred
         return out
 
+    def predict_vector(self, params, param_names, xp=np):
+        """Full theory vector for one parameter vector, as in
+        :meth:`NNEmulator.predict_vector`.
+
+        The spectra's modes partition the vector, so the spectrum predictions
+        are joined and put back in order with one gather.
+        """
+        parts = [self.emulators[s].predict_vector(params, param_names, xp)
+                 for s in self.spectrum_order]
+        joined = np.concatenate([self.mode_indices[s] for s in self.spectrum_order])
+        order = np.empty(self.n_modes, dtype=int)
+        order[joined] = np.arange(self.n_modes)
+        return xp.concatenate(parts)[order]
+
     def save_to(self, filename: str) -> None:
         """Save each spectrum emulator and a likelihood-level manifest.
 

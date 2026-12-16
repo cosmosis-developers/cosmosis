@@ -121,7 +121,9 @@ def load_checkpoint(sampler: Any) -> bool:
 
     for name, value in checkpoint["state"].items():
         setattr(sampler, name, value)
-    np.random.set_state(checkpoint["random_state"])
+    # Applied by restore_random_state once the resumed round starts, so that
+    # set-up work done before then does not shift the random numbers.
+    sampler._resume_random_state = checkpoint["random_state"]
     sampler.iterations = checkpoint["iterations"]
     sampler._round_evaluated = checkpoint["stage"] == EVALUATED
 
@@ -132,3 +134,15 @@ def load_checkpoint(sampler: Any) -> bool:
     print(f"Resuming ROSE from its checkpoint: round {sampler.iterations + 1} "
           f"of {sampler.max_iterations}, starting with {where}.")
     return True
+
+
+def restore_random_state(sampler: Any) -> None:
+    """Restore NumPy's random state from the checkpoint, if resuming.
+
+    Emulator training and the training-set draws use NumPy's global random
+    state, so restoring it makes a resumed run match an uninterrupted one.
+    """
+    state = getattr(sampler, "_resume_random_state", None)
+    if state is not None:
+        np.random.set_state(state)
+        sampler._resume_random_state = None

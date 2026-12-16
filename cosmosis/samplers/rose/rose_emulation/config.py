@@ -178,7 +178,8 @@ ROSE_PRESETS: Dict[str, Dict[str, Any]] = {
 
 # Python packages ROSE needs: import name -> pip package name
 REQUIRED_PACKAGES = {
-    "tensorflow": "tensorflow",
+    "jax": "jax",
+    "optax": "optax",
     "sklearn": "scikit-learn",
     "emcee": "emcee",
     "tqdm": "tqdm",
@@ -187,8 +188,8 @@ REQUIRED_PACKAGES = {
 FINAL_SAMPLER_PACKAGES = {
     "emcee": {},
     "nautilus": {"nautilus": "nautilus-sampler"},
-    "nuts": {"tensorflow_probability": "tensorflow-probability"},
-    "numpyro": {"numpyro": "numpyro", "jax": "jax"},
+    "nuts": {"numpyro": "numpyro"},
+    "numpyro": {"numpyro": "numpyro"},
 }
 
 
@@ -207,15 +208,6 @@ def check_rose_dependencies() -> None:
             "The ROSE sampler needs these Python packages, which are not "
             f"installed: {', '.join(missing)}. Install them with "
             "pip install \"cosmosis[rose]\""
-        )
-    import tensorflow as tf
-    keras_version = str(getattr(tf.keras, "__version__", "2"))
-    if int(keras_version.split(".")[0]) >= 3:
-        raise ImportError(
-            f"TensorFlow is using Keras {keras_version}, which ROSE does not "
-            "support yet. Install the tf-keras package (pip install tf-keras) "
-            "and set the environment variable TF_USE_LEGACY_KERAS=1 before "
-            "running cosmosis."
         )
 
 
@@ -657,166 +649,117 @@ class RoseConfigMixin:
         logger.info(f"Nautilus configured for final iteration: n_live={self.nautilus_n_live}, "
                    f"n_eff={self.nautilus_n_eff}")
     
-    def _configure_nuts_parameters(self) -> None:
-        """Configure NUTS sampling parameters for final iteration.
+    # NUTS options from earlier versions of ROSE: TFP NUTS (nuts_*) and the
+    # jax2tf NumPyro path (numpyro_*). The old names are still read.
+    NUTS_OPTION_ALIASES = {
+        "nuts_num_warmup": ["numpyro_num_warmup", "nuts_num_burnin_steps"],
+        "nuts_num_samples": ["numpyro_num_samples", "nuts_num_results"],
+        "nuts_num_chains": ["numpyro_num_chains"],
+        "nuts_target_accept_prob": ["numpyro_target_accept_prob"],
+        "nuts_max_tree_depth": ["numpyro_max_tree_depth"],
+        "nuts_sample_unit_space": ["numpyro_sample_unit_space"],
+        "nuts_progress_bar": ["numpyro_progress_bar"],
+        "nuts_chain_method": ["numpyro_chain_method"],
+        "nuts_pilot_chain": ["numpyro_pilot_chain"],
+    }
+    # TFP NUTS options with no NumPyro equivalent
+    REMOVED_NUTS_OPTIONS = [
+        "nuts_num_adaptation_steps",
+        "nuts_fixed_step_size",
+        "nuts_max_energy_diff",
+        "nuts_unrolled_leapfrog_steps",
+        "nuts_parallel_iterations",
+        "nuts_progress_interval",
+    ]
 
-        Default diagonal-mass mode uses TFP's Stan-style
-        ``windowed_sampling.make_windowed_adapt_kernel`` (expanding fast/slow
-        windows for step size + diagonal mass). Prefer
-        ``nuts_sample_unit_space=T`` so all parameters share a common scale;
-        in physical space the diagonal mass prior uses pilot-chain variances
-        or ``(prior_width/4)^2`` instead of unit variance.
+    def _read_nuts_option(self, option: str, option_type: type, default: Any) -> Any:
+        """Read a NUTS option, accepting the older name if the new one is unset."""
+        if not self.ini.has_option(self.name, option):
+            for alias in self.NUTS_OPTION_ALIASES.get(option, []):
+                if self.ini.has_option(self.name, alias):
+                    logger.warning(f"Option {alias} is now called {option}")
+                    return self.read_ini(alias, option_type, default)
+        return self.read_ini(option, option_type, default)
+
+    def _configure_nuts_parameters(self) -> None:
+        """Configure the NumPyro NUTS sampler for the final iteration.
+
+        ``final_sampler = nuts`` and ``final_sampler = numpyro`` are the same
+        thing: NumPyro's NUTS, differentiating through the JAX version of the
+        emulators. Step size and mass matrix are adapted during warm-up.
         """
-        self.nuts_step_size = self.read_ini("nuts_step_size", float, 0.05)
-        self.nuts_use_fixed_step_size = self.read_ini("nuts_use_fixed_step_size", bool, False)
-        self.nuts_fixed_step_size = self.read_ini("nuts_fixed_step_size", float, 0.3)
-        self.nuts_max_tree_depth = self.read_ini("nuts_max_tree_depth", int, 12)
-        self.nuts_max_energy_diff = self.read_ini("nuts_max_energy_diff", float, 1000.0)
-        # TFP NUTS: compile N leapfrog steps into one TF op (usually leave at 1).
-        self.nuts_unrolled_leapfrog_steps = self.read_ini("nuts_unrolled_leapfrog_steps", int, 1)
-        # TFP while_loop parallel_iterations for the NUTS tree build.
-        self.nuts_parallel_iterations = self.read_ini("nuts_parallel_iterations", int, 10)
-        self.nuts_num_adaptation_steps = self.read_ini("nuts_num_adaptation_steps", int, 1000)
-        self.nuts_num_burnin_steps = self.read_ini("nuts_num_burnin_steps", int, 1000)
-        self.nuts_num_results = self.read_ini("nuts_num_results", int, 2000)
-        self.nuts_num_chains = self.read_ini("nuts_num_chains", int, 1)
-        # Stan / TFP windowed default is ~0.8–0.85; 0.75 explores a bit more.
-        self.nuts_target_accept_prob = self.read_ini("nuts_target_accept_prob", float, 0.8)
-        self.nuts_sample_unit_space = self.read_ini("nuts_sample_unit_space", bool, True)
-        self.nuts_progress_interval = self.read_ini("nuts_progress_interval", int, 100)
-        # Mass-matrix / momentum preconditioning:
-        #   none      — identity mass + DualAveraging step size
-        #   diagonal  — Stan-style windowed DualAveraging + diagonal mass (default)
-        #   dense     — fixed dense mass from previous ROSE chain + DualAveraging
-        #               step size (windowed mass adapt is diagonal-only)
-        self.nuts_mass_matrix = self.read_ini_choices(
-            "nuts_mass_matrix", str, ["none", "diagonal", "dense"], "diagonal"
+        for option in self.REMOVED_NUTS_OPTIONS:
+            if self.ini.has_option(self.name, option):
+                logger.warning(
+                    f"Option {option} is no longer used: NUTS now runs in "
+                    "NumPyro, which adapts the step size and mass matrix "
+                    "throughout nuts_num_warmup"
+                )
+
+        self.nuts_num_warmup = self._read_nuts_option("nuts_num_warmup", int, 1000)
+        self.nuts_num_samples = self._read_nuts_option("nuts_num_samples", int, 2000)
+        self.nuts_num_chains = self._read_nuts_option("nuts_num_chains", int, 4)
+        self.nuts_target_accept_prob = self._read_nuts_option(
+            "nuts_target_accept_prob", float, 0.8
         )
-        # Optional CosmoSIS text chain used for NUTS init + mass pilot when
-        # ``trained_before=T`` (no in-memory tempered chain). Leave blank to
-        # skip; then init falls back to randomized / pipeline starts.
-        self.nuts_pilot_chain = self.read_ini("nuts_pilot_chain", str, "")
-        
-        # Validate NUTS parameters
-        if self.nuts_step_size <= 0:
-            raise ValueError("nuts_step_size must be > 0")
-        if self.nuts_fixed_step_size <= 0:
-            raise ValueError("nuts_fixed_step_size must be > 0")
-        if self.nuts_max_tree_depth < 1:
-            raise ValueError("nuts_max_tree_depth must be >= 1")
-        if self.nuts_unrolled_leapfrog_steps < 1:
-            raise ValueError("nuts_unrolled_leapfrog_steps must be >= 1")
-        if self.nuts_parallel_iterations < 1:
-            raise ValueError("nuts_parallel_iterations must be >= 1")
-        if self.nuts_num_results < 100:
-            logger.warning(f"nuts_num_results ({self.nuts_num_results}) is very small")
+        self.nuts_max_tree_depth = self._read_nuts_option("nuts_max_tree_depth", int, 10)
+        self.nuts_step_size = self.read_ini("nuts_step_size", float, 1.0)
+        self.nuts_use_fixed_step_size = self.read_ini("nuts_use_fixed_step_size", bool, False)
+        # none: identity mass matrix; diagonal or dense: adapted during warm-up,
+        # starting from the previous ROSE chain's covariance when there is one.
+        # Dense mixes much better for correlated posteriors such as 3x2pt.
+        self.nuts_mass_matrix = self.read_ini_choices(
+            "nuts_mass_matrix", str, ["none", "diagonal", "dense"], "dense"
+        )
+        self.nuts_sample_unit_space = self._read_nuts_option(
+            "nuts_sample_unit_space", bool, True
+        )
+        self.nuts_progress_bar = self._read_nuts_option("nuts_progress_bar", bool, True)
+        # vectorized runs the chains in lockstep on one device, which suits a
+        # cheap emulator likelihood.
+        self.nuts_chain_method = self._read_nuts_option("nuts_chain_method", str, "vectorized")
+        if self.nuts_chain_method not in ("parallel", "sequential", "vectorized"):
+            raise ValueError(
+                "nuts_chain_method must be parallel, sequential or vectorized, "
+                f"not {self.nuts_chain_method!r}"
+            )
+        # Chain file for the starting points and initial mass matrix when
+        # there is no chain from an earlier round in memory (trained_before=T).
+        # With trained_before=F the previous round's tempered chain is used,
+        # or failing that the latest *_tempering_*_iteration_*.txt file.
+        self.nuts_pilot_chain = self._read_nuts_option("nuts_pilot_chain", str, "")
+
+        if self.nuts_num_warmup < 0:
+            raise ValueError("nuts_num_warmup must be >= 0")
+        if self.nuts_num_samples < 100:
+            logger.warning(f"nuts_num_samples ({self.nuts_num_samples}) is very small")
         if self.nuts_num_chains < 1:
             raise ValueError("nuts_num_chains must be >= 1")
         if not (0.5 <= self.nuts_target_accept_prob <= 0.99):
-            raise ValueError("nuts_target_accept_prob should be in (0.5, 0.99), e.g. 0.65-0.8 for better exploration")
-        if self.nuts_progress_interval < 0:
-            raise ValueError(
-                "nuts_progress_interval must be >= 0 "
-                "(chunk size for the tqdm bar; 0 disables the bar)"
-            )
-        if self.nuts_num_adaptation_steps > self.nuts_num_burnin_steps:
-            logger.warning(
-                f"nuts_num_adaptation_steps ({self.nuts_num_adaptation_steps}) > "
-                f"nuts_num_burnin_steps ({self.nuts_num_burnin_steps}); "
-                "mass/step adaptation will continue into the retained samples. "
-                "Prefer burnin >= adaptation so windowed warmup is discarded."
-            )
-        if self.nuts_use_fixed_step_size and self.nuts_num_adaptation_steps > 0:
-            logger.info(
-                "nuts_use_fixed_step_size=T: DualAveraging / windowed adaptation "
-                f"disabled; using fixed step_size={self.nuts_fixed_step_size}"
-            )
-        if (
-            not self.nuts_sample_unit_space
-            and self.nuts_mass_matrix == "diagonal"
-            and not self.nuts_use_fixed_step_size
-        ):
-            logger.info(
-                "nuts_sample_unit_space=F: diagonal mass prior will use pilot "
-                "variances or (prior_width/4)^2 — not unit variance"
-            )
-        
+            raise ValueError("nuts_target_accept_prob should be in (0.5, 0.99)")
+        if self.nuts_max_tree_depth < 1:
+            raise ValueError("nuts_max_tree_depth must be >= 1")
+        if self.nuts_step_size <= 0:
+            raise ValueError("nuts_step_size must be > 0")
+
+        if self.nuts_chain_method == "parallel" and self.nuts_num_chains > 1:
+            # Parallel chains on a CPU need one JAX device per chain, which has
+            # to be set up before JAX first starts. This changes how XLA uses
+            # the CPU, so the emulator training rounds will not be
+            # bit-for-bit the same as with the other chain methods.
+            from .utils import import_jax
+            import_jax()
+            import numpyro
+            numpyro.set_host_device_count(self.nuts_num_chains)
+
         logger.info(
-            f"NUTS configured for final iteration: step_size={self.nuts_step_size}, "
-            f"fixed_step={self.nuts_use_fixed_step_size}/{self.nuts_fixed_step_size}, "
+            f"NUTS configured: warmup={self.nuts_num_warmup}, "
+            f"samples={self.nuts_num_samples}, chains={self.nuts_num_chains}, "
+            f"target_accept={self.nuts_target_accept_prob}, "
             f"max_tree_depth={self.nuts_max_tree_depth}, "
-            f"unrolled_leapfrog={self.nuts_unrolled_leapfrog_steps}, "
-            f"parallel_iterations={self.nuts_parallel_iterations}, "
-            f"num_results={self.nuts_num_results}, "
-            f"adaptation/burnin={self.nuts_num_adaptation_steps}/"
-            f"{self.nuts_num_burnin_steps}, "
-            f"target_accept_prob={self.nuts_target_accept_prob}, "
-            f"sample_unit_space={self.nuts_sample_unit_space}, "
-            f"mass_matrix={self.nuts_mass_matrix} "
-            f"({'windowed Stan schedule' if self.nuts_mass_matrix == 'diagonal' and not self.nuts_use_fixed_step_size else 'non-windowed'}); "
-            f"multi-chain uses CosmoSIS pool.map when pool is available"
-        )
-
-    def _configure_numpyro_parameters(self) -> None:
-        """Configure NumPyro NUTS (JAX) for the final iteration.
-
-        The tempered posterior is still the TF autodiff likelihood used by TFP
-        NUTS; ``jax.experimental.jax2tf.call_tf`` wraps it so NumPyro can
-        differentiate through TF. Requires ``numpyro``, ``jax``, and a
-        TF/JAX pair compatible with ``jax2tf`` (see ROSE docs).
-        """
-        self.numpyro_num_warmup = self.read_ini("numpyro_num_warmup", int, 1000)
-        self.numpyro_num_samples = self.read_ini("numpyro_num_samples", int, 2000)
-        self.numpyro_num_chains = self.read_ini("numpyro_num_chains", int, 4)
-        self.numpyro_target_accept_prob = self.read_ini(
-            "numpyro_target_accept_prob", float, 0.8
-        )
-        self.numpyro_max_tree_depth = self.read_ini("numpyro_max_tree_depth", int, 10)
-        self.numpyro_sample_unit_space = self.read_ini(
-            "numpyro_sample_unit_space", bool, True
-        )
-        self.numpyro_progress_bar = self.read_ini("numpyro_progress_bar", bool, True)
-        self.numpyro_chain_method = self.read_ini_choices(
-            "numpyro_chain_method",
-            str,
-            ["parallel", "sequential", "vectorized"],
-            "parallel",
-        )
-        # Pilot chain for init / mass matrix when there is no in-memory ROSE
-        # chain (typical with trained_before=T). With trained_before=F the
-        # previous tempered emcee chain is used automatically; if that is
-        # missing, the latest *_tempering_*_iteration_*.txt next to the
-        # CosmoSIS output is auto-selected. Leave blank unless overriding.
-        # Reuse nuts_pilot_chain if numpyro_pilot_chain is blank.
-        self.numpyro_pilot_chain = self.read_ini("numpyro_pilot_chain", str, "")
-        if not str(self.numpyro_pilot_chain).strip():
-            self.numpyro_pilot_chain = self.read_ini("nuts_pilot_chain", str, "")
-
-        if self.numpyro_num_warmup < 0:
-            raise ValueError("numpyro_num_warmup must be >= 0")
-        if self.numpyro_num_samples < 100:
-            logger.warning(
-                f"numpyro_num_samples ({self.numpyro_num_samples}) is very small"
-            )
-        if self.numpyro_num_chains < 1:
-            raise ValueError("numpyro_num_chains must be >= 1")
-        if not (0.5 <= self.numpyro_target_accept_prob <= 0.99):
-            raise ValueError("numpyro_target_accept_prob should be in (0.5, 0.99)")
-        if self.numpyro_max_tree_depth < 1:
-            raise ValueError("numpyro_max_tree_depth must be >= 1")
-
-        # Alias pilot path onto nuts_pilot_chain so _maybe_load_nuts_pilot_chain works.
-        self.nuts_pilot_chain = str(self.numpyro_pilot_chain)
-        # Alias unit-space flag for shared init helpers.
-        self.nuts_sample_unit_space = bool(self.numpyro_sample_unit_space)
-
-        logger.info(
-            f"NumPyro configured: warmup={self.numpyro_num_warmup}, "
-            f"samples={self.numpyro_num_samples}, chains={self.numpyro_num_chains}, "
-            f"target_accept={self.numpyro_target_accept_prob}, "
-            f"max_tree_depth={self.numpyro_max_tree_depth}, "
-            f"unit_space={self.numpyro_sample_unit_space}, "
-            f"chain_method={self.numpyro_chain_method}"
+            f"mass_matrix={self.nuts_mass_matrix}, "
+            f"unit_space={self.nuts_sample_unit_space}, "
+            f"chain_method={self.nuts_chain_method}"
         )
 
     def _configure_advanced_options(self) -> None:
@@ -994,12 +937,9 @@ class RoseConfigMixin:
             if self.output is not None:
                 self.output.add_column("log_weight", float)
         
-        # NUTS (TensorFlow Probability) configuration for final iteration
-        elif self.final_sampler == "nuts":
+        # NUTS for the final iteration; "numpyro" is the older name
+        elif self.final_sampler in ("nuts", "numpyro"):
             self._configure_nuts_parameters()
-        # NumPyro NUTS: TF emulator log-prob via jax2tf.call_tf
-        elif self.final_sampler == "numpyro":
-            self._configure_numpyro_parameters()
         else:
         # If the final sampler is emcee then it just inherits
         # the sampler settings used for all the intermediate

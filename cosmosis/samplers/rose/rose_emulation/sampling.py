@@ -1,9 +1,9 @@
 """
 MCMC sampling methods for ROSE sampler.
 
-This module contains methods for running MCMC sampling using emcee, nautilus,
-TFP NUTS, and NumPyro NUTS (via jax2tf.call_tf), and processing the resulting
-chains.
+This module contains methods for running MCMC sampling using emcee, nautilus
+and NumPyro's NUTS (differentiating through the JAX emulators), and processing
+the resulting chains.
 """
 
 import logging
@@ -11,7 +11,7 @@ import os
 import shutil
 from functools import partial
 from timeit import default_timer
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -216,45 +216,15 @@ class RoseSamplingMixin:
         self._process_nautilus_results(nautilus_sampler, tempering)
         return time_sampling_s
 
-    def _nn_emulator_tf_bundle(self, emulator, varied_names, DTYPE):
-        """Pack NNEmulator TF constants and param indices into the full varied vector."""
-        import tensorflow as tf
+    def _build_nuts_likelihood_contexts(self, data_vectors, data_inv_covariance):
+        """Pair each trained emulator with its data vector and inverse covariance.
 
-        missing = [p for p in emulator.model_parameters if p not in varied_names]
-        if missing:
-            raise ValueError(
-                f"Emulator model_parameters not in varied params: {missing}"
-            )
-        param_indices = [varied_names.index(p) for p in emulator.model_parameters]
-        return {
-            "emulator": emulator,
-            "param_indices": tf.constant(param_indices, dtype=tf.int32),
-            "X_mean": tf.constant(
-                [emulator.X_mean[key] for key in emulator.model_parameters], dtype=DTYPE
-            ),
-            "X_std": tf.constant(
-                [emulator.X_std[key] for key in emulator.model_parameters], dtype=DTYPE
-            ),
-            "y_mean": tf.constant(emulator.y_mean, dtype=DTYPE),
-            "y_std": tf.constant(emulator.y_std, dtype=DTYPE),
-        }
-
-    def _build_nuts_likelihood_contexts(self, data_vectors, data_inv_covariance, DTYPE):
-        """Build differentiable likelihood contexts for all trained emulators.
-
-        Supports:
-        - one or more CosmoSIS likelihood entries in ``self.emulator``
-        - ``NNEmulator`` (single network per likelihood)
-        - ``CompositeSpectrumEmulator`` (``spectrum_emulators=T``): the three
-          probe nets (WL/XC/GC) belong to *one* likelihood. Predictions are
-          scattered into the full theory vector and chi2 uses the *full*
-          inverse covariance (including cross-probe blocks). Per-spectrum
-          likelihoods are never formed or summed.
+        One context per CosmoSIS likelihood. With ``spectrum_emulators=T`` the
+        likelihood's emulator is a ``CompositeSpectrumEmulator``: the probe
+        networks fill disjoint slices of one theory vector, and chi2 uses the
+        *full* inverse covariance (including cross-probe blocks). Per-spectrum
+        likelihoods are never formed or summed.
         """
-        import tensorflow as tf
-        from .nn_emulator import NNEmulator
-        from .three_by_two.spectrum_emulator import CompositeSpectrumEmulator
-
         if isinstance(self.emulator, dict):
             emulators = self.emulator
         else:
@@ -265,228 +235,143 @@ class RoseSamplingMixin:
             )
             emulators = {name: self.emulator}
 
-        varied_names = [str(p) for p in self.pipeline.varied_params]
         contexts = []
         for name, emu in emulators.items():
             if name not in data_vectors or name not in data_inv_covariance:
                 logger.warning(
                     f"NUTS: skipping likelihood '{name}' — missing data vector "
-                    "or inverse covariance for autodiff chi2"
+                    "or inverse covariance"
                 )
                 continue
-            dv = tf.constant(np.atleast_1d(data_vectors[name]), dtype=DTYPE)
-            icov = tf.constant(np.atleast_2d(data_inv_covariance[name]), dtype=DTYPE)
-
-            if isinstance(emu, CompositeSpectrumEmulator):
-                subs = []
-                for spectrum in emu.spectrum_order:
-                    sub = emu.emulators[spectrum]
-                    if not isinstance(sub, NNEmulator):
-                        raise TypeError(
-                            f"Composite sub-emulator '{name}/{spectrum}' must be NNEmulator"
-                        )
-                    bundle = self._nn_emulator_tf_bundle(sub, varied_names, DTYPE)
-                    idx = np.asarray(emu.mode_indices[spectrum], dtype=np.int32).ravel()
-                    bundle["mode_indices"] = tf.constant(idx.reshape(-1, 1), dtype=tf.int32)
-                    bundle["spectrum"] = spectrum
-                    subs.append(bundle)
-                contexts.append(
-                    {
-                        "type": "composite",
-                        "name": name,
-                        "subs": subs,
-                        "n_modes": int(emu.n_modes),
-                        "data_vector": dv,
-                        "inv_covariance": icov,
-                    }
-                )
-                logger.info(
-                    f"NUTS autodiff: composite '{name}' spectra "
-                    f"{[s['spectrum'] for s in subs]} assembled into one "
-                    f"{emu.n_modes}-mode theory vector; chi2 uses full inv-cov "
-                    f"(cross-probe blocks included, not summed per spectrum)"
-                )
-            elif isinstance(emu, NNEmulator) or hasattr(emu, "cp_nn"):
-                bundle = self._nn_emulator_tf_bundle(emu, varied_names, DTYPE)
-                contexts.append(
-                    {
-                        "type": "nn",
-                        "name": name,
-                        "bundle": bundle,
-                        "data_vector": dv,
-                        "inv_covariance": icov,
-                    }
-                )
-                logger.info(
-                    f"NUTS autodiff: single NN emulator '{name}' "
-                    f"({len(emu.model_parameters)} params, "
-                    f"{int(np.asarray(emu.y_mean).size)} modes)"
-                )
-            else:
+            if not hasattr(emu, "predict_vector"):
                 raise TypeError(
-                    f"Unsupported emulator type for NUTS autodiff: "
-                    f"{type(emu).__name__} ('{name}')"
+                    f"Unsupported emulator type for NUTS: {type(emu).__name__} ('{name}')"
                 )
+            contexts.append({
+                "name": name,
+                "emulator": emu,
+                "data_vector": np.atleast_1d(np.asarray(data_vectors[name], dtype=np.float64)),
+                "inv_covariance": np.atleast_2d(
+                    np.asarray(data_inv_covariance[name], dtype=np.float64)
+                ),
+            })
+            logger.info(
+                f"NUTS: emulated likelihood '{name}' ({type(emu).__name__}, "
+                f"{contexts[-1]['data_vector'].size} modes)"
+            )
 
         if not contexts:
-            logger.warning(
-                "NUTS: no differentiable likelihood contexts built; "
-                "will fall back to non-TF pipeline likelihood"
+            raise RuntimeError(
+                "NUTS needs at least one emulated likelihood with a data vector "
+                "and inverse covariance; none were found"
             )
-        elif len(contexts) > 1:
+        if len(contexts) > 1:
             logger.info(
-                f"NUTS autodiff will sum chi2 over {len(contexts)} likelihoods: "
+                f"NUTS will sum chi2 over {len(contexts)} likelihoods: "
                 f"{[c['name'] for c in contexts]}"
             )
         return contexts
 
-    def _nn_emulator_predict_tf(self, physical_params_tf, bundle, DTYPE):
-        """Differentiable NNEmulator theory prediction from the full param vector."""
-        import tensorflow as tf
+    def _nuts_log_prior(self, physical, jnp):
+        """Differentiable log prior over the varied parameters."""
+        from ....runtime.prior import GaussianPrior, TruncatedGaussianPrior, UniformPrior
 
-        emulator = bundle["emulator"]
-        params_sub = tf.gather(physical_params_tf, bundle["param_indices"])
-        params_norm = (params_sub - bundle["X_mean"]) / bundle["X_std"]
-        params_nn_norm = (
-            params_norm - emulator.cp_nn.parameters_mean
-        ) / emulator.cp_nn.parameters_std
-
-        if len(params_nn_norm.shape) == 1:
-            params_nn_norm = tf.expand_dims(params_nn_norm, 0)
-
-        pred_norm = emulator.cp_nn.predictions_normalized_tf(params_nn_norm)
-        if len(pred_norm.shape) == 2:
-            pred_norm = pred_norm[0]
-
-        pred_intermediate = pred_norm * bundle["y_std"] + bundle["y_mean"]
-        predictions = emulator.backtransform_tf(pred_intermediate, dtype=DTYPE)
-
-        if getattr(emulator, "amplitude_prefactor", None) is not None:
-            param_index = {p: i for i, p in enumerate(emulator.model_parameters)}
-            amp = emulator.amplitude_prefactor.factors_tf(params_sub, param_index, DTYPE)
-            predictions = predictions * amp
-        return predictions
-
-    def _nuts_theory_vector_tf(self, physical_params_tf, context, DTYPE):
-        """Build the full theory vector for one CosmoSIS likelihood.
-
-        For ``spectrum_emulators=T``, probe networks only supply disjoint
-        slices of that vector; they do not define separate likelihoods.
-        """
-        import tensorflow as tf
-
-        if context["type"] == "nn":
-            return self._nn_emulator_predict_tf(
-                physical_params_tf, context["bundle"], DTYPE
-            )
-
-        # Composite: predict each spectrum slice, scatter into one DV.
-        predictions = tf.zeros([context["n_modes"]], dtype=DTYPE)
-        for sub in context["subs"]:
-            pred_s = self._nn_emulator_predict_tf(physical_params_tf, sub, DTYPE)
-            predictions = tf.tensor_scatter_nd_update(
-                predictions, sub["mode_indices"], pred_s
-            )
-        return predictions
-
-    def _verify_nuts_gradients(self, test_params: np.ndarray, tempering: float,
-                               contexts, DTYPE) -> None:
-        """Verify gradient computation by comparing autodiff with finite differences."""
-        import tensorflow as tf
-
-        logger.info("Verifying NUTS gradient computation...")
-
-        test_params_tf = tf.constant(test_params, dtype=DTYPE)
-
-        with tf.GradientTape() as tape:
-            tape.watch(test_params_tf)
-            log_prob_tf = self._log_prob_nuts_impl(
-                test_params_tf, contexts, tempering, DTYPE
-            )
-
-        grad_autodiff = tape.gradient(log_prob_tf, test_params_tf)
-
-        if grad_autodiff is None:
-            logger.error("Autodiff gradient is None! Gradient computation may be broken.")
-            return
-
-        # tf.gather in the likelihood can make this an IndexedSlices
-        grad_autodiff_np = tf.convert_to_tensor(grad_autodiff).numpy()
-
-        eps = 1e-5
-        grad_finite_diff = np.zeros_like(test_params)
-
-        log_prob_base = self._log_prob_nuts_impl(
-            test_params_tf, contexts, tempering, DTYPE, TF=True
-        ).numpy()
-
-        log_prob_base_no_tf = self._log_prob_nuts_impl(
-            test_params_tf, contexts, tempering, DTYPE, TF=False
-        ).numpy()
-
-        for i in range(len(test_params)):
-            params_forward = test_params.copy()
-            params_forward[i] += eps
-            params_forward_tf = tf.constant(params_forward, dtype=DTYPE)
-
-            log_prob_forward = self._log_prob_nuts_impl(
-                params_forward_tf, contexts, tempering, DTYPE, False
-            ).numpy()
-
-            params_backward = test_params.copy()
-            params_backward[i] -= eps
-            params_backward_tf = tf.constant(params_backward, dtype=DTYPE)
-
-            log_prob_backward = self._log_prob_nuts_impl(
-                params_backward_tf, contexts, tempering, DTYPE, False
-            ).numpy()
-
-            grad_finite_diff[i] = (log_prob_forward - log_prob_backward) / (2 * eps)
-
-        logger.info("=" * 60)
-        logger.info("Gradient Verification Results")
-        logger.info("=" * 60)
-        logger.info(f"Test point: {test_params}")
-        logger.info(f"Log probability: {log_prob_base:.6f}")
-        logger.info(f"Log probability no TF: {log_prob_base_no_tf:.6f}")
-        logger.info("")
-        logger.info("Parameter | Autodiff Gradient | Finite Diff Gradient | Relative Error")
-        logger.info("-" * 70)
-
-        max_rel_error = 0.0
-        for i, param_name in enumerate(self.pipeline.varied_params):
-            autodiff_val = grad_autodiff_np[i]
-            finite_diff_val = grad_finite_diff[i]
-
-            if abs(autodiff_val) > 1e-10 or abs(finite_diff_val) > 1e-10:
-                rel_error = abs(autodiff_val - finite_diff_val) / max(
-                    abs(autodiff_val), abs(finite_diff_val), 1e-10
-                )
+        log_prior = 0.0
+        for i, param in enumerate(self.pipeline.varied_params):
+            value = physical[i]
+            prior = param.prior
+            in_bounds = (value >= param.limits[0]) & (value <= param.limits[1])
+            if isinstance(prior, UniformPrior):
+                term = prior.norm
+            elif isinstance(prior, (GaussianPrior, TruncatedGaussianPrior)):
+                term = -0.5 * (value - prior.mu) ** 2 / prior.sigma2 - prior.norm
             else:
-                rel_error = abs(autodiff_val - finite_diff_val)
+                raise NotImplementedError(
+                    f"NUTS supports uniform and (truncated) Gaussian priors, "
+                    f"not {type(prior).__name__} on {param}"
+                )
+            log_prior = log_prior + jnp.where(in_bounds, term, -jnp.inf)
+        return log_prior
 
-            max_rel_error = max(max_rel_error, rel_error)
+    def _nuts_log_posterior(self, physical, contexts, tempering, jnp):
+        """Tempered log posterior from the emulators, differentiable in JAX.
 
-            logger.info(
-                f"{param_name.name:20s} | {autodiff_val:15.6e} | "
-                f"{finite_diff_val:15.6e} | {rel_error:10.2e}"
-            )
+        Independent chi2 terms are only summed across separate CosmoSIS
+        likelihoods, never across the spectra of one likelihood.
+        """
+        varied_names = [str(p) for p in self.pipeline.varied_params]
+        log_like = 0.0
+        for context in contexts:
+            theory = context["emulator"].predict_vector(physical, varied_names, jnp)
+            diff = theory - context["data_vector"]
+            log_like = log_like - 0.5 * diff @ context["inv_covariance"] @ diff
+        return (log_like + self._nuts_log_prior(physical, jnp)) * tempering
 
-        logger.info("-" * 70)
-        logger.info(f"Maximum relative error: {max_rel_error:.2e}")
+    def _nuts_log_density(self, coords, contexts, tempering, jnp):
+        """Log density in the coordinates NUTS samples.
 
-        if max_rel_error > 0.1:
-            logger.warning(
-                f"Large gradient discrepancy detected! Max relative error: {max_rel_error:.2e}"
-            )
-            logger.warning("This may cause poor NUTS exploration. Check gradient computation.")
-        elif max_rel_error > 0.01:
-            logger.warning(
-                f"Moderate gradient discrepancy. Max relative error: {max_rel_error:.2e}"
-            )
+        In physical space this is the tempered posterior. In the unit cube
+        (where u is the prior CDF of each parameter) the prior is already in
+        the transform, since dx/du = 1/p(x); so the unit-cube density of the
+        tempered target (L p)^T is (L p)^T / p.
+        """
+        if not self.nuts_sample_unit_space:
+            return self._nuts_log_posterior(coords, contexts, tempering, jnp)
+        physical = self._unit_to_physical(coords, jnp)
+        log_post = self._nuts_log_posterior(physical, contexts, tempering, jnp)
+        return log_post - self._nuts_log_prior(physical, jnp)
+
+    def _verify_nuts_gradients(self, test_coords: np.ndarray, contexts, tempering: float) -> None:
+        """Compare autodiff gradients of the NUTS target with finite differences."""
+        import jax
+        import jax.numpy as jnp
+
+        def log_density(coords):
+            return self._nuts_log_density(coords, contexts, tempering, jnp)
+
+        test_coords = np.asarray(test_coords, dtype=np.float64)
+        value, grad = jax.value_and_grad(log_density)(jnp.asarray(test_coords))
+        grad = np.asarray(grad)
+
+        eps = 1e-6
+        grad_fd = np.zeros_like(test_coords)
+        for i in range(test_coords.size):
+            step = np.zeros_like(test_coords)
+            step[i] = eps
+            grad_fd[i] = (float(log_density(test_coords + step))
+                          - float(log_density(test_coords - step))) / (2 * eps)
+
+        # The emulator log posterior should match the emulated pipeline's
+        if self.nuts_sample_unit_space:
+            physical = np.asarray(self._unit_to_physical(test_coords, np), dtype=float)
         else:
-            logger.info("Gradients match well. Gradient computation appears correct.")
+            physical = test_coords
+        pipeline_post = self.emu_pipeline.run_results(physical).post * tempering
+        jax_post = float(self._nuts_log_posterior(jnp.asarray(physical), contexts,
+                                                  tempering, jnp))
 
+        logger.info("=" * 60)
+        logger.info("NUTS gradient check")
+        logger.info(f"Log posterior (JAX emulator): {jax_post:.6f}")
+        logger.info(f"Log posterior (emulated pipeline): {pipeline_post:.6f}")
+        logger.info("Parameter | Autodiff gradient | Finite-difference gradient | Relative error")
+        max_rel_error = 0.0
+        for i, param in enumerate(self.pipeline.varied_params):
+            scale = max(abs(grad[i]), abs(grad_fd[i]), 1e-10)
+            rel_error = abs(grad[i] - grad_fd[i]) / scale
+            max_rel_error = max(max_rel_error, rel_error)
+            logger.info(f"{str(param):30s} | {grad[i]:15.6e} | {grad_fd[i]:15.6e} | {rel_error:10.2e}")
+        logger.info(f"Maximum relative error: {max_rel_error:.2e}")
+        if max_rel_error > 0.01:
+            logger.warning(
+                f"NUTS gradients disagree with finite differences "
+                f"(max relative error {max_rel_error:.2e}); sampling may be poor"
+            )
+        if np.isfinite(pipeline_post) and abs(jax_post - pipeline_post) > 0.01 * max(1.0, abs(pipeline_post)):
+            logger.warning(
+                "The JAX emulator log posterior differs from the emulated "
+                f"pipeline's ({jax_post:.4f} vs {pipeline_post:.4f})"
+            )
         logger.info("=" * 60)
 
     def _nuts_pilot_samples_for_mass(self) -> Optional[np.ndarray]:
@@ -615,7 +500,7 @@ class RoseSamplingMixin:
         Priority:
         1. In-memory ``unit_chain`` / ``chain_logpost`` from the previous ROSE
            emcee iteration (``trained_before=F`` path).
-        2. Explicit ``numpyro_pilot_chain`` / ``nuts_pilot_chain`` file.
+        2. An explicit ``nuts_pilot_chain`` file.
         3. If ``trained_before=F``, auto-discover the latest
            ``*_tempering_*_iteration_*.txt`` next to the CosmoSIS output.
         """
@@ -633,7 +518,7 @@ class RoseSamplingMixin:
             return
 
         path = str(getattr(self, "nuts_pilot_chain", "") or "").strip()
-        source = "nuts_pilot_chain / numpyro_pilot_chain"
+        source = "nuts_pilot_chain"
         if path and not os.path.exists(path):
             logger.warning(
                 f"{source} not found: {path} "
@@ -690,112 +575,65 @@ class RoseSamplingMixin:
         u = np.clip(np.asarray(unit, dtype=np.float64), eps, 1.0 - eps)
         return np.log(u) - np.log1p(-u)
 
-    def _unit_to_physical_tf(self, unit_tf, DTYPE):
-        """Map CosmoSIS unit-cube coordinates → physical via prior CDF inverses.
+    def _unit_to_physical(self, unit, xp):
+        """Map CosmoSIS unit-cube coordinates to physical values by inverse prior CDF.
 
-        Matches ``pipeline.denormalize_vector_from_prior``. A linear
-        ``low + u*(high-low)`` map is **wrong** for Gaussian / truncated-Gaussian
-        nuisance parameters (photo-z, m-cal, …): unit ``u≈0.84`` is +1σ under
-        the prior CDF, but the linear map sends it near the hard prior edge and
-        destroys the likelihood (typical symptom: NumPyro ``post ~ -10^2…-10^3``
-        while the emcee pilot on the same emulator is ``post ~ +O(10)``).
+        Matches ``pipeline.denormalize_vector_from_prior``. (A linear map
+        between the limits would be wrong for Gaussian priors on nuisance
+        parameters.) Differentiable with ``xp=jax.numpy``.
         """
-        import tensorflow as tf
-        from ....runtime.prior import (
-            GaussianPrior,
-            TruncatedGaussianPrior,
-            UniformPrior,
-        )
+        from ....runtime.prior import GaussianPrior, TruncatedGaussianPrior, UniformPrior
+        if xp is np:
+            from scipy.special import ndtr, ndtri
+        else:
+            from jax.scipy.special import ndtr, ndtri
 
-        unit = tf.reshape(unit_tf, [-1])
-        # Stay inside open (0,1) for Uniform edges and erfinv stability.
-        # NUTS may propose values slightly outside [0, 1].
-        u_eps = tf.constant(1e-7, dtype=DTYPE)
-        one = tf.constant(1.0, dtype=DTYPE)
-        unit = tf.clip_by_value(unit, u_eps, one - u_eps)
-        sqrt2 = tf.constant(np.sqrt(2.0), dtype=DTYPE)
-
-        def _normal_ppf(u):
-            return sqrt2 * tf.math.erfinv(2.0 * u - 1.0)
-
-        def _normal_cdf(z):
-            return 0.5 * (1.0 + tf.math.erf(z / sqrt2))
-
+        # Stay inside (0, 1) for the edges of uniform priors and for ndtri
+        unit = xp.clip(unit, 1e-7, 1.0 - 1e-7)
         pieces = []
         for i, param in enumerate(self.pipeline.varied_params):
-            u_i = unit[i]
+            u = unit[i]
             prior = param.prior
             if isinstance(prior, UniformPrior):
-                a = tf.constant(float(prior.a), dtype=DTYPE)
-                b = tf.constant(float(prior.b), dtype=DTYPE)
-                pieces.append(a + u_i * (b - a))
+                pieces.append(prior.a + u * (prior.b - prior.a))
             elif isinstance(prior, TruncatedGaussianPrior):
-                mu = tf.constant(float(prior.mu), dtype=DTYPE)
-                sigma = tf.constant(float(prior.sigma), dtype=DTYPE)
-                a = tf.constant(float(prior.a), dtype=DTYPE)
-                b = tf.constant(float(prior.b), dtype=DTYPE)
-                cdf_a = _normal_cdf(a)
-                cdf_b = _normal_cdf(b)
-                p = cdf_a + u_i * (cdf_b - cdf_a)
-                z = _normal_ppf(p)
-                pieces.append(mu + sigma * z)
+                cdf_a, cdf_b = ndtr(prior.a), ndtr(prior.b)
+                pieces.append(prior.mu + prior.sigma * ndtri(cdf_a + u * (cdf_b - cdf_a)))
             elif isinstance(prior, GaussianPrior):
-                mu = tf.constant(float(prior.mu), dtype=DTYPE)
-                sigma = tf.constant(float(prior.sigma), dtype=DTYPE)
-                pieces.append(mu + sigma * _normal_ppf(u_i))
+                pieces.append(prior.mu + prior.sigma * ndtri(u))
             else:
-                # Fall back to hard limits (same as the old linear map).
-                lo = tf.constant(float(param.limits[0]), dtype=DTYPE)
-                hi = tf.constant(float(param.limits[1]), dtype=DTYPE)
-                pieces.append(lo + u_i * (hi - lo))
-        return tf.stack(pieces, axis=0)
+                raise NotImplementedError(
+                    "NUTS with nuts_sample_unit_space=T supports uniform and "
+                    f"(truncated) Gaussian priors, not {type(prior).__name__} on {param}"
+                )
+        return xp.stack(pieces)
 
-    def _nuts_initial_mass_mean_variance(self, ndim: int, DTYPE, tf, initial_state):
-        """Weakly informative RunningVariance prior for diagonal mass adaptation.
+    def _nuts_initial_inverse_mass(self, unconstrained: bool) -> Optional[np.ndarray]:
+        """Starting inverse mass matrix from the previous ROSE chain, if any.
 
-        Unit-cube sampling → unit variance (natural scale).
-        Physical-space sampling → prefer diagonal of the tempered pilot chain;
-        otherwise ``(prior_width / 4)^2`` so DualAveraging is not started with
-        a unit-variance mass that is wildly mismatched to Ωm vs w vs biases.
+        It is the chain's variance (diagonal) or covariance (dense) in the
+        coordinates NUTS samples; NumPyro keeps adapting it during warm-up.
         """
-        mean0 = tf.reshape(tf.cast(initial_state, DTYPE), [ndim])
+        if self.nuts_mass_matrix == "none":
+            return None
         pilot = self._nuts_pilot_samples_for_mass()
-        if pilot is not None:
-            max_rows = 5000
-            if pilot.shape[0] > max_rows:
-                rng = np.random.default_rng(getattr(self, "seed", None) or 0)
-                pilot = pilot[
-                    rng.choice(pilot.shape[0], size=max_rows, replace=False)
-                ]
-            var = np.var(pilot, axis=0)
-            var = np.maximum(var, 1e-12)
-            mean_np = np.mean(pilot, axis=0)
-            logger.info(
-                "Diagonal mass prior from pilot chain "
-                f"(med σ={float(np.median(np.sqrt(var))):.3g})"
-            )
-            return (
-                tf.constant(mean_np, dtype=DTYPE),
-                tf.constant(var, dtype=DTYPE),
-            )
+        if pilot is None:
+            return None
+        if unconstrained:
+            pilot = self._logit_unit_cube(pilot)
+        max_rows = 5000
+        if pilot.shape[0] > max_rows:
+            rng = np.random.default_rng(getattr(self, "seed", None) or 0)
+            pilot = pilot[rng.choice(pilot.shape[0], size=max_rows, replace=False)]
+        if self.nuts_mass_matrix == "dense":
+            cov = np.atleast_2d(np.cov(pilot, rowvar=False))
+            logger.info("NUTS: initial dense mass matrix from the previous chain")
+            # Keep it positive definite
+            return cov + 1e-10 * np.eye(cov.shape[0])
+        logger.info("NUTS: initial diagonal mass matrix from the previous chain")
+        return np.maximum(np.var(pilot, axis=0), 1e-12)
 
-        if self.nuts_sample_unit_space:
-            var = tf.ones([ndim], dtype=DTYPE)
-            logger.info(
-                "Diagonal mass prior: unit variance (sampling in unit cube)"
-            )
-            return mean0, var
-
-        widths = self._nuts_prior_widths()
-        # ~Uniform[a,b] std is width/√12; use width/4 as a slightly broader start.
-        var = tf.constant(np.maximum((widths / 4.0) ** 2, 1e-12), dtype=DTYPE)
-        logger.info(
-            "Diagonal mass prior: (prior_width/4)^2 per parameter "
-            "(physical space; no pilot chain)"
-        )
-        return mean0, var
-
-    def _nuts_initial_states(self, n_chains: int, DTYPE, tf):
+    def _nuts_initial_states(self, n_chains: int) -> List[np.ndarray]:
         """Initial NUTS states in the sampling coordinate (unit or physical).
 
         Prefer the highest-posterior points from the previous tempered ROSE
@@ -846,7 +684,7 @@ class RoseSamplingMixin:
                 logger.warning(
                     "NUTS/NumPyro init: no tempered chain available "
                     "(trained_before without a previous ROSE chain / "
-                    "numpyro_pilot_chain); using randomized / pipeline starts"
+                    "nuts_pilot_chain); using randomized / pipeline starts"
                 )
             else:
                 logger.warning(
@@ -898,432 +736,50 @@ class RoseSamplingMixin:
                 f"(no usable tempered posterior ranking)"
             )
 
-        return [
-            tf.constant(np.asarray(s, dtype=np.float32), dtype=DTYPE) for s in starts
-        ]
-
-    def _nuts_dense_momentum_distribution(self, ndim: int, DTYPE, tfp, tf):
-        """Build a fixed dense momentum distribution from the previous ROSE chain.
-
-        Optimal HMC mass is ≈ Cov(θ)^{-1}, so momentum ~ N(0, Cov(θ)^{-1}).
-        Falls back to None if no usable pilot samples exist.
-        """
-        tfd = tfp.distributions
-        pilot = self._nuts_pilot_samples_for_mass()
-        if pilot is None:
-            return None
-
-        # Subsample for stable/fast cov estimate if the tempered chain is huge.
-        max_rows = 5000
-        if pilot.shape[0] > max_rows:
-            rng = np.random.default_rng(getattr(self, "seed", None) or 0)
-            idx = rng.choice(pilot.shape[0], size=max_rows, replace=False)
-            pilot = pilot[idx]
-
-        cov = np.cov(pilot, rowvar=False)
-        cov = np.atleast_2d(cov)
-        # Ridge for PSD / invertibility (important in high-D 3x2pt).
-        eps = 1e-3 * float(np.mean(np.diag(cov))) + 1e-8
-        cov = cov + eps * np.eye(cov.shape[0])
-        try:
-            mom_cov = np.linalg.inv(cov)
-        except np.linalg.LinAlgError:
-            logger.warning("Dense mass: covariance inversion failed; falling back")
-            return None
-
-        # Symmetrize numerical noise.
-        mom_cov = 0.5 * (mom_cov + mom_cov.T)
-        scale_tril = tf.linalg.cholesky(tf.constant(mom_cov, dtype=DTYPE))
-        momentum_distribution = tfd.MultivariateNormalTriL(
-            loc=tf.zeros([ndim], dtype=DTYPE),
-            scale_tril=scale_tril,
-        )
-        cond = float(np.linalg.cond(cov))
-        logger.info(
-            f"Dense mass matrix from {pilot.shape[0]} pilot samples "
-            f"(position cov cond≈{cond:.2e}, ridge={eps:.2e})"
-        )
-        return momentum_distribution
-
-    def _build_nuts_adaptive_kernel(self, log_prob_nuts, initial_state, DTYPE, tfp, tf):
-        """Build NUTS with Stan-style windowed step-size / mass adaptation.
-
-        Default (``nuts_mass_matrix=diagonal``) uses TFP's
-        ``windowed_sampling.make_windowed_adapt_kernel`` — the same expanding
-        fast/slow window schedule as ``windowed_adaptive_nuts`` / Stan — rather
-        than a hand-nested DualAveraging → DiagonalMassMatrix stack (easy to
-        mis-time so the mass freezes on transient burn-in).
-
-        ``nuts_mass_matrix``:
-          - ``none``: identity mass, DualAveraging step-size only
-          - ``diagonal``: windowed DualAveraging + diagonal mass (default)
-          - ``dense``: fixed dense mass from previous ROSE chain + DualAveraging
-            step-size (windowed mass adapt is diagonal-only in this TFP API)
-        """
-        from tensorflow_probability.python.experimental.mcmc import (
-            windowed_sampling as windowed_mcmc,
-        )
-
-        ndim = int(np.prod(initial_state.shape))
-        # initial_state may be [ndim] or [n_chains, ndim]; mass is per-event dim.
-        if len(initial_state.shape) > 1:
-            ndim = int(initial_state.shape[-1])
-        mass_mode = getattr(self, "nuts_mass_matrix", "diagonal")
-        step_size = (
-            self.nuts_fixed_step_size
-            if self.nuts_use_fixed_step_size
-            else self.nuts_step_size
-        )
-
-        nuts_kwargs = dict(
-            target_log_prob_fn=log_prob_nuts,
-            step_size=step_size,
-            max_tree_depth=self.nuts_max_tree_depth,
-            max_energy_diff=self.nuts_max_energy_diff,
-            unrolled_leapfrog_steps=self.nuts_unrolled_leapfrog_steps,
-            parallel_iterations=self.nuts_parallel_iterations,
-            name="nuts_kernel",
-        )
-
-        # ----- fixed step size: no DualAveraging / windowed schedule -----
-        if self.nuts_use_fixed_step_size:
-            if mass_mode == "dense":
-                mom = self._nuts_dense_momentum_distribution(ndim, DTYPE, tfp, tf)
-                if mom is not None:
-                    nuts_kwargs["momentum_distribution"] = mom
-                    logger.info(
-                        f"Fixed-step preconditioned NUTS (dense mass), "
-                        f"step_size={step_size}"
-                    )
-                    return tfp.experimental.mcmc.PreconditionedNoUTurnSampler(
-                        **nuts_kwargs
-                    )
-                mass_mode = "diagonal"
-            if mass_mode == "none":
-                logger.info(f"Fixed-step NUTS (identity mass), step_size={step_size}")
-                return tfp.mcmc.NoUTurnSampler(**nuts_kwargs)
-            logger.info(
-                f"Fixed-step preconditioned NUTS (identity mass start), "
-                f"step_size={step_size}"
-            )
-            return tfp.experimental.mcmc.PreconditionedNoUTurnSampler(**nuts_kwargs)
-
-        # ----- dense: fixed pilot mass + step-size adaptation only -----
-        if mass_mode == "dense":
-            mom = self._nuts_dense_momentum_distribution(ndim, DTYPE, tfp, tf)
-            if mom is not None:
-                nuts_kwargs["momentum_distribution"] = mom
-                kernel = tfp.experimental.mcmc.PreconditionedNoUTurnSampler(
-                    **nuts_kwargs
-                )
-                logger.info(
-                    f"Dense-mass NUTS + DualAveraging step size "
-                    f"({self.nuts_num_adaptation_steps} steps, "
-                    f"target_accept={self.nuts_target_accept_prob})"
-                )
-                return tfp.mcmc.DualAveragingStepSizeAdaptation(
-                    inner_kernel=kernel,
-                    num_adaptation_steps=self.nuts_num_adaptation_steps,
-                    target_accept_prob=self.nuts_target_accept_prob,
-                )
-            logger.warning(
-                "nuts_mass_matrix=dense requested but no usable previous "
-                "chain; falling back to windowed diagonal adaptation"
-            )
-            mass_mode = "diagonal"
-
-        # ----- none: step-size adaptation, identity mass -----
-        if mass_mode == "none":
-            kernel = tfp.mcmc.NoUTurnSampler(**nuts_kwargs)
-            logger.info(
-                f"NUTS (identity mass) + DualAveraging step size "
-                f"({self.nuts_num_adaptation_steps} steps, "
-                f"target_accept={self.nuts_target_accept_prob})"
-            )
-            return tfp.mcmc.DualAveragingStepSizeAdaptation(
-                inner_kernel=kernel,
-                num_adaptation_steps=self.nuts_num_adaptation_steps,
-                target_accept_prob=self.nuts_target_accept_prob,
-            )
-
-        # ----- diagonal (default): Stan-style windowed adaptation -----
-        mean0, var0 = self._nuts_initial_mass_mean_variance(
-            ndim, DTYPE, tf, initial_state
-        )
-        initial_running_variance = tfp.experimental.stats.RunningVariance.from_stats(
-            num_samples=tf.constant(float(max(ndim, 10)), dtype=DTYPE),
-            mean=mean0,
-            variance=var0,
-        )
-        dual_averaging_kwargs = {
-            "num_adaptation_steps": int(self.nuts_num_adaptation_steps),
-            "target_accept_prob": float(self.nuts_target_accept_prob),
-        }
-        logger.info(
-            f"Windowed adaptive NUTS (Stan schedule via "
-            f"tfp.experimental.mcmc.windowed_sampling): "
-            f"adaptation={self.nuts_num_adaptation_steps}, "
-            f"target_accept={self.nuts_target_accept_prob}, "
-            f"step_size={step_size}, max_tree_depth={self.nuts_max_tree_depth}"
-        )
-        return windowed_mcmc.make_windowed_adapt_kernel(
-            kind="nuts",
-            proposal_kernel_kwargs=nuts_kwargs,
-            dual_averaging_kwargs=dual_averaging_kwargs,
-            initial_running_variance=initial_running_variance,
-            chain_axis_names=None,
-            shard_axis_names=None,
-        )
+        return [np.asarray(s, dtype=np.float64) for s in starts]
 
     def _run_nuts_sampling(self, tempering: float) -> float:
-        """Run NUTS sampling using TensorFlow Probability.
+        """Run NumPyro's NUTS on the JAX emulator posterior.
+
+        Used for ``final_sampler = nuts`` (or its older name ``numpyro``).
+        The chains run on this process, in float64; with an MPI pool the
+        other processes wait.
 
         Returns:
-            Wall-clock seconds spent in NUTS sampling (excludes chain file I/O).
+            Wall-clock seconds spent sampling (excludes chain file I/O).
         """
-        try:
-            import tensorflow as tf
-            import tensorflow_probability as tfp
-        except ImportError as e:
-            raise ImportError(
-                "TensorFlow and TensorFlow Probability are required for NUTS sampling. "
-                f"Install with: pip install tensorflow tensorflow-probability. Error: {e}"
-            )
-        
+        utils_module.import_jax()
+        import jax
+
         if self.emu_pipeline is None:
-            logger.warning("emu_pipeline is None, setting it up now (this should happen in execute())")
             self.compute_fiducial_setup_emu_pipeline()
-        
-        logger.info(
-            f"Starting NUTS sampling with step_size={self.nuts_step_size}, "
-            f"max_tree_depth={self.nuts_max_tree_depth}, "
-            f"num_results={self.nuts_num_results}, "
-            f"adaptation={self.nuts_num_adaptation_steps}, "
-            f"burnin={self.nuts_num_burnin_steps}, "
-            f"mass_matrix={self.nuts_mass_matrix}, "
-            f"unit_space={self.nuts_sample_unit_space}"
-        )
-
         if not self.emulator:
-            raise RuntimeError("Emulators not set. This should be set during training or loading.")
-        DTYPE = tf.float32
+            raise RuntimeError(
+                "Emulators not set. Train or load them before NUTS sampling."
+            )
+        # Switched on globally rather than with the jax.enable_x64 context
+        # manager, which only covers this thread and not NumPyro's
+        # progress-bar callbacks.
+        x64_before = bool(jax.config.jax_enable_x64)
+        jax.config.update("jax_enable_x64", True)
+        try:
+            return self._run_nuts_sampling_x64(tempering)
+        finally:
+            jax.config.update("jax_enable_x64", x64_before)
 
-        # Starts in the NUTS coordinate (unit cube or physical). Prefer
-        # high-posterior tempered-chain points when available.
-        chain_starts = self._nuts_initial_states(self.nuts_num_chains, DTYPE, tf)
-        initial_state = chain_starts[0]
+    def _run_nuts_sampling_x64(self, tempering: float) -> float:
+        import jax
+        import jax.numpy as jnp
+        from numpyro.diagnostics import summary as numpyro_summary
+        from numpyro.infer import MCMC, NUTS
+
+        n_chains = int(self.nuts_num_chains)
+        chain_starts = self._nuts_initial_states(n_chains)
         if self.nuts_sample_unit_space:
-            initial_state_physical = self._denormalize_unit_vector(
-                initial_state.numpy()
-            )
+            initial_physical = self._denormalize_unit_vector(chain_starts[0])
         else:
-            initial_state_physical = np.asarray(initial_state.numpy(), dtype=float)
-        logger.info(f"Initial physical state for NUTS: {initial_state_physical}")
-
-        # Differentiable log-prob: one context per CosmoSIS likelihood.
-        # spectrum_emulators=T → CompositeSpectrumEmulator under that likelihood:
-        # assemble WL/XC/GC into one theory vector, then one full-cov chi2.
-        contexts = []
-        data_vectors = None
-        data_inv_covariance = None
-        try:
-            like, data_vectors_theory, data_vectors, data_inv_covariance, error_vectors, block = utils_module.task(
-                initial_state_physical, self, True
-            )
-            logger.info(
-                f"Extracted data vectors for likelihoods: {list(data_vectors.keys())} "
-                f"and covariance matrices for: {list(data_inv_covariance.keys())}"
-            )
-            contexts = self._build_nuts_likelihood_contexts(
-                data_vectors, data_inv_covariance, DTYPE
-            )
-        except Exception as e:
-            logger.warning(f"Could not get sample run for NUTS data extraction: {e}")
-            logger.warning("NUTS will use fallback likelihood computation (slower, no gradients)")
-
-        if not data_vectors or not data_inv_covariance:
-            raise RuntimeError(
-                "NUTS requires data vectors and inverse covariances extracted "
-                "from the pipeline (needed for autodiff chi2 and MPI workers). "
-                f"Extraction failed or returned empty (keys={list((data_vectors or {}).keys())})."
-            )
-
-        # Verify gradient computation by comparing with finite differences
-        self._verify_nuts_gradients(initial_state_physical, tempering, contexts, DTYPE)
-
-        # Ensure workers can load the same emulator from disk (emcee/nautilus pattern).
-        model_path = self._worker_emu_model_path()
-        if self.pool is not None and self.emulator and model_path is not None:
-            for name, emu in (
-                self.emulator.items()
-                if isinstance(self.emulator, dict)
-                else [("likelihood", self.emulator)]
-            ):
-                if not getattr(emu, "trained", False):
-                    continue
-                save_base = os.path.join(model_path, name)
-                if not os.path.exists(save_base + ".npz"):
-                    logger.info(
-                        f"Saving emulator for '{name}' to disk so NUTS workers can load it"
-                    )
-                    if hasattr(emu, "save_to"):
-                        emu.save_to(save_base)
-
-        # Pilot samples for mass-matrix adaptation (subsample for pickling/MPI).
-        pilot_unit = None
-        pilot_physical = None
-        pilot_logpost = None
-        self._maybe_load_nuts_pilot_chain()
-        pilot = self._nuts_pilot_samples_for_mass()
-        if pilot is not None:
-            max_rows = 5000
-            if pilot.shape[0] > max_rows:
-                rng = np.random.default_rng(getattr(self, "seed", None) or 0)
-                idx = rng.choice(pilot.shape[0], size=max_rows, replace=False)
-            else:
-                idx = np.arange(pilot.shape[0])
-            if self.nuts_sample_unit_space:
-                pilot_unit = np.asarray(self.unit_chain, dtype=np.float64)[idx]
-                pilot_physical = np.asarray(self.chain, dtype=np.float64)[idx]
-            else:
-                pilot_physical = np.asarray(self.chain, dtype=np.float64)[idx]
-                pilot_unit = np.asarray(self.unit_chain, dtype=np.float64)[idx]
-            if getattr(self, "chain_logpost", None) is not None:
-                pilot_logpost = np.asarray(self.chain_logpost, dtype=float)[idx]
-
-        # Pack likelihood data as plain numpy (picklable for MPI).
-        data_vectors_np = {
-            k: np.asarray(v, dtype=np.float64) for k, v in data_vectors.items()
-        }
-        inv_cov_np = {
-            k: np.asarray(v, dtype=np.float64) for k, v in data_inv_covariance.items()
-        }
-
-        tasks = []
-        for chain_idx, start in enumerate(chain_starts):
-            seed_i = None
-            if self.seed is not None:
-                seed_i = int(self.seed) + int(chain_idx)
-            tasks.append(
-                {
-                    "chain_idx": int(chain_idx),
-                    "initial_state": np.asarray(start.numpy(), dtype=np.float32),
-                    "tempering": float(tempering),
-                    "model_path": model_path,
-                    "data_vectors": data_vectors_np,
-                    "data_inv_covariance": inv_cov_np,
-                    "pilot_unit": pilot_unit,
-                    "pilot_physical": pilot_physical,
-                    "pilot_logpost": pilot_logpost,
-                    "seed": seed_i,
-                    # Progress bar on every rank/chain unless nuts_progress_interval=0.
-                    "enable_progress": True,
-                }
-            )
-
-        use_pool = (
-            self.pool is not None
-            and self.nuts_num_chains > 1
-        )
-        start_time = default_timer()
-        if use_pool:
-            pool_size = getattr(self.pool, "size", None)
-            logger.info(
-                f"Dispatching {self.nuts_num_chains} NUTS chain(s) via CosmoSIS "
-                f"pool.map (pool size={pool_size})"
-            )
-            results = self.pool.map(utils_module.nuts_chain_worker, tasks)
-        else:
-            if self.pool is not None and self.nuts_num_chains == 1:
-                logger.info(
-                    "NUTS: single chain — running on master only "
-                    "(no pool.map overhead)"
-                )
-            results = [self._execute_one_nuts_chain(t) for t in tasks]
-
-        # Combine chains in chain_idx order (pool.map preserves task order).
-        results = sorted(results, key=lambda r: int(r["chain_idx"]))
-        all_chains = [r["samples"] for r in results]
-        all_log_probs = [r["log_probs"] for r in results]
-        all_blobs = [r["blobs"] for r in results]
-
-        if self.nuts_num_chains > 1:
-            self.chain = np.vstack(all_chains)
-            self.nuts_logp = np.concatenate(all_log_probs)
-            self.blobs = [item for sublist in all_blobs for item in sublist]
-        else:
-            self.chain = all_chains[0] if all_chains else np.array([])
-            self.nuts_logp = np.array(all_log_probs[0]) if all_log_probs else np.array([])
-            self.blobs = all_blobs[0] if all_blobs else []
-
-        self.unit_chain = np.array([
-            self.pipeline.normalize_vector_to_prior(p) for p in self.chain
-        ])
-
-        end_time = default_timer()
-        time_sampling_s = end_time - start_time
-        logger.info(
-            f"NUTS sampling took {time_sampling_s:.1f} seconds "
-            f"({self.nuts_num_chains} chain(s)"
-            + (f", pool size={getattr(self.pool, 'size', '?')}" if use_pool else ", serial")
-            + ")"
-        )
-
-        self._process_nuts_results(tempering)
-        return time_sampling_s
-
-    def _run_numpyro_sampling(self, tempering: float) -> float:
-        """Run NumPyro NUTS with the TF emulator log-prob via ``jax2tf.call_tf``.
-
-        Reuses the same differentiable TF likelihood as TFP NUTS
-        (:meth:`_log_prob_nuts_impl`); JAX only sees a wrapped callable, so the
-        CosmoPower / spectrum emulators stay in TensorFlow.
-        """
-        try:
-            import numpyro
-            from numpyro.infer import MCMC, NUTS as NumPyroNUTS
-        except ImportError as e:
-            raise ImportError(
-                "NumPyro is required for final_sampler=numpyro. "
-                "Install a version compatible with your JAX (e.g. "
-                "`pip install 'numpyro==0.13.2'` with jax 0.4.x). "
-                f"Original error: {e}"
-            )
-        try:
-            # Host-device count must be set before JAX initializes devices.
-            n_chains = int(self.numpyro_num_chains)
-            if n_chains > 1 and self.numpyro_chain_method == "parallel":
-                numpyro.set_host_device_count(n_chains)
-            import jax
-            import jax.numpy as jnp
-            from jax.experimental import jax2tf
-            import tensorflow as tf
-        except ImportError as e:
-            raise ImportError(
-                "JAX + jax2tf are required for final_sampler=numpyro. "
-                f"Original error: {e}"
-            )
-
-        if self.emu_pipeline is None:
-            self.compute_fiducial_setup_emu_pipeline()
-
-        if not self.emulator:
-            raise RuntimeError(
-                "Emulators not set. Train or load them before NumPyro sampling."
-            )
-
-        DTYPE = tf.float32
-        ndim = int(self.ndim)
-        # Reuse NUTS unit-space / pilot helpers (aliases set in config).
-        self.nuts_sample_unit_space = bool(self.numpyro_sample_unit_space)
-        chain_starts = self._nuts_initial_states(n_chains, DTYPE, tf)
-        initial_state = chain_starts[0]
-        if self.numpyro_sample_unit_space:
-            initial_physical = self._denormalize_unit_vector(initial_state.numpy())
-        else:
-            initial_physical = np.asarray(initial_state.numpy(), dtype=float)
-
-        logger.info(f"NumPyro initial physical state: {initial_physical}")
+            initial_physical = np.asarray(chain_starts[0], dtype=float)
+        logger.info(f"NUTS initial physical state: {initial_physical}")
 
         try:
             (
@@ -1336,145 +792,72 @@ class RoseSamplingMixin:
             ) = utils_module.task(initial_physical, self, True)
         except Exception as e:
             raise RuntimeError(
-                "NumPyro requires data vectors / inv-cov from the pipeline "
-                f"for the TF likelihood. Extraction failed: {e}"
+                "NUTS needs the data vectors and inverse covariances from the "
+                f"pipeline, but extracting them failed: {e}"
             ) from e
 
-        contexts = self._build_nuts_likelihood_contexts(
-            data_vectors, data_inv_covariance, DTYPE
-        )
-        self._verify_nuts_gradients(initial_physical, tempering, contexts, DTYPE)
+        contexts = self._build_nuts_likelihood_contexts(data_vectors, data_inv_covariance)
+        self._verify_nuts_gradients(chain_starts[0], contexts, tempering)
 
-        # Concrete TF log-prob with fixed signature for jax2tf.
-        if self.numpyro_sample_unit_space:
-            # autograph=False: AutoGraph can misbind NNEmulator methods
-            # (e.g. backtransform_tf → _linna_feature_space_loss_arrays) when
-            # jax2tf.call_tf traces this graph. Match the TFP NUTS path.
-            # Unit → physical via prior CDF (not linear limits): required for
-            # Gaussian nuisance parameters. No extra (high-low) Jacobian —
-            # CosmoSIS emcee also evaluates the full prior in physical space.
-            @tf.function(
-                input_signature=[tf.TensorSpec([ndim], tf.float32)],
-                autograph=False,
-            )
-            def log_prob_tf(state):
-                physical = self._unit_to_physical_tf(state, DTYPE)
-                return self._log_prob_nuts_impl(
-                    physical, contexts, tempering, DTYPE
-                )
-        else:
-
-            @tf.function(
-                input_signature=[tf.TensorSpec([ndim], tf.float32)],
-                autograph=False,
-            )
-            def log_prob_tf(state):
-                return self._log_prob_nuts_impl(
-                    state, contexts, tempering, DTYPE
-                )
-
-        log_prob_jax = jax2tf.call_tf(log_prob_tf)
-
-        # NumPyro NUTS treats the state as unconstrained ℝⁿ. For unit-cube
-        # sampling, work in logit space and map with sigmoid so leapfrog
-        # cannot leave (0,1) (avoids CosmoSIS denormalize crashes and most
-        # boundary divergences). Include the sigmoid Jacobian so the target
-        # remains the CosmoSIS measure on the unit cube.
-        if self.numpyro_sample_unit_space:
-
+        # NumPyro samples unconstrained reals. In the unit cube we sample
+        # z = logit(u), so leapfrog steps cannot leave (0, 1), and add the
+        # sigmoid Jacobian so the target is unchanged.
+        unconstrained = bool(self.nuts_sample_unit_space)
+        if unconstrained:
             def potential_fn(z):
-                z32 = jnp.asarray(z, dtype=jnp.float32)
-                u = jax.nn.sigmoid(z32)
+                u = jax.nn.sigmoid(z)
                 log_jac = jnp.sum(jnp.log(u) + jnp.log1p(-u))
-                return -log_prob_jax(u) - log_jac
-
-            init_stack = np.stack(
-                [
-                    self._logit_unit_cube(np.asarray(s.numpy(), dtype=np.float64))
-                    for s in chain_starts
-                ],
-                axis=0,
-            ).astype(np.float32)
+                return -self._nuts_log_density(u, contexts, tempering, jnp) - log_jac
+            init_params = np.stack([self._logit_unit_cube(s) for s in chain_starts])
         else:
-
             def potential_fn(z):
-                z32 = jnp.asarray(z, dtype=jnp.float32)
-                return -log_prob_jax(z32)
+                return -self._nuts_log_density(z, contexts, tempering, jnp)
+            init_params = np.stack(chain_starts)
 
-            init_stack = np.stack(
-                [np.asarray(s.numpy(), dtype=np.float32) for s in chain_starts],
-                axis=0,
-            )
-        init_params = jnp.asarray(init_stack)
-
-        seed = int(self.seed) if self.seed is not None else 0
-        rng_key = jax.random.PRNGKey(seed)
-
-        kernel = NumPyroNUTS(
+        kernel = NUTS(
             potential_fn=potential_fn,
-            target_accept_prob=float(self.numpyro_target_accept_prob),
-            max_tree_depth=int(self.numpyro_max_tree_depth),
+            step_size=float(self.nuts_step_size),
+            adapt_step_size=not self.nuts_use_fixed_step_size,
+            inverse_mass_matrix=self._nuts_initial_inverse_mass(unconstrained),
+            adapt_mass_matrix=self.nuts_mass_matrix != "none",
+            dense_mass=self.nuts_mass_matrix == "dense",
+            target_accept_prob=float(self.nuts_target_accept_prob),
+            max_tree_depth=int(self.nuts_max_tree_depth),
         )
         mcmc = MCMC(
             kernel,
-            num_warmup=int(self.numpyro_num_warmup),
-            num_samples=int(self.numpyro_num_samples),
+            num_warmup=int(self.nuts_num_warmup),
+            num_samples=int(self.nuts_num_samples),
             num_chains=n_chains,
-            progress_bar=bool(self.numpyro_progress_bar),
-            chain_method=str(self.numpyro_chain_method),
+            progress_bar=bool(self.nuts_progress_bar),
+            chain_method=str(self.nuts_chain_method),
         )
 
         logger.info(
-            f"Starting NumPyro NUTS: chains={n_chains}, "
-            f"warmup={self.numpyro_num_warmup}, samples={self.numpyro_num_samples}, "
-            f"chain_method={self.numpyro_chain_method}"
+            f"Starting NUTS: chains={n_chains}, warmup={self.nuts_num_warmup}, "
+            f"samples={self.nuts_num_samples}, chain_method={self.nuts_chain_method}"
         )
+        seed = int(self.seed) if self.seed is not None else 0
         start_time = default_timer()
-        mcmc.run(rng_key, init_params=init_params)
-        end_time = default_timer()
-        time_sampling_s = end_time - start_time
+        mcmc.run(
+            jax.random.PRNGKey(seed),
+            init_params=jnp.asarray(init_params if n_chains > 1 else init_params[0]),
+            extra_fields=("diverging",),
+        )
+        time_sampling_s = default_timer() - start_time
 
-        # Diagnostics (R-hat / n_eff) to the ROSE logger.
-        try:
-            import io
-            from contextlib import redirect_stdout
+        by_chain = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64)
+        n_divergent = int(np.sum(mcmc.get_extra_fields()["diverging"]))
+        self.nuts_diagnostics = self._nuts_diagnostics(
+            numpyro_summary(by_chain), n_divergent, by_chain.shape[0] * by_chain.shape[1]
+        )
 
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                mcmc.print_summary(exclude_deterministic=False)
-            summary = buf.getvalue().strip()
-            if summary:
-                logger.info("NumPyro summary:\n%s", summary)
-        except Exception as exc:
-            logger.warning("NumPyro print_summary failed: %s", exc)
-
-        raw_samples = mcmc.get_samples(group_by_chain=True)
-        if isinstance(raw_samples, dict):
-            # Older NumPyro may name unconstrained sites (e.g. "Param:0").
-            if len(raw_samples) != 1:
-                raise RuntimeError(
-                    f"NumPyro returned multiple sample sites: {list(raw_samples)}"
-                )
-            raw_samples = next(iter(raw_samples.values()))
-        by_chain = np.asarray(raw_samples, dtype=np.float64)
-        # Expect (n_chains, n_samples, ndim); fall back if flat.
-        if by_chain.ndim == 2:
-            samples_coord = by_chain
-        elif by_chain.ndim == 3:
-            samples_coord = by_chain.reshape(-1, by_chain.shape[-1])
+        samples = by_chain.reshape(-1, by_chain.shape[-1])
+        if unconstrained:
+            unit = 1.0 / (1.0 + np.exp(-samples))
+            samples_physical = np.array([self._denormalize_unit_vector(u) for u in unit])
         else:
-            raise RuntimeError(
-                f"Unexpected NumPyro sample shape {by_chain.shape}"
-            )
-
-        if self.numpyro_sample_unit_space:
-            # Samples are in logit / unconstrained space → unit cube → physical.
-            unit = 1.0 / (1.0 + np.exp(-samples_coord))
-            samples_physical = np.array(
-                [self._denormalize_unit_vector(unit[i]) for i in range(len(unit))]
-            )
-        else:
-            samples_physical = samples_coord
+            samples_physical = samples
 
         chain_log_probs = []
         chain_blobs = []
@@ -1485,9 +868,7 @@ class RoseSamplingMixin:
                 chain_blobs.append((r.prior, r.extra))
             except Exception:
                 chain_log_probs.append(-np.inf)
-                chain_blobs.append(
-                    (-np.inf, [np.nan] * self.pipeline.number_extra)
-                )
+                chain_blobs.append((-np.inf, [np.nan] * self.pipeline.number_extra))
 
         self.chain = np.asarray(samples_physical, dtype=np.float64)
         self.nuts_logp = np.asarray(chain_log_probs, dtype=float)
@@ -1497,341 +878,28 @@ class RoseSamplingMixin:
         )
 
         logger.info(
-            f"NumPyro sampling took {time_sampling_s:.1f} seconds "
+            f"NUTS sampling took {time_sampling_s:.1f} seconds "
             f"({len(self.chain)} samples from {n_chains} chain(s))"
         )
         self._process_nuts_results(tempering)
         return time_sampling_s
 
-    def _execute_one_nuts_chain(self, task: dict) -> dict:
-        """Run a single NUTS chain; safe for CosmoSIS ``pool.map`` workers.
-
-        Builds TF contexts / adaptive kernel locally (not picklable across MPI).
-        """
-        try:
-            import tensorflow as tf
-            import tensorflow_probability as tfp
-        except ImportError as e:
-            raise ImportError(
-                "TensorFlow and TensorFlow Probability are required for NUTS sampling. "
-                f"Error: {e}"
-            )
-
-        chain_idx = int(task["chain_idx"])
-        tempering = float(task["tempering"])
-        DTYPE = tf.float32
-        initial_state = tf.constant(
-            np.asarray(task["initial_state"], dtype=np.float32), dtype=DTYPE
-        )
-
-        # Install pilot chain on this process for mass-matrix / dense prior.
-        if task.get("pilot_unit") is not None:
-            self.unit_chain = np.asarray(task["pilot_unit"], dtype=np.float64)
-        if task.get("pilot_physical") is not None:
-            self.chain = np.asarray(task["pilot_physical"], dtype=np.float64)
-        if task.get("pilot_logpost") is not None:
-            self.chain_logpost = np.asarray(task["pilot_logpost"], dtype=float)
-
-        if self.emu_pipeline is None:
-            self.compute_fiducial_setup_emu_pipeline()
-
-        contexts = self._build_nuts_likelihood_contexts(
-            task["data_vectors"], task["data_inv_covariance"], DTYPE
-        )
-
-        if self.nuts_sample_unit_space:
-
-            def log_prob_nuts(state_tf):
-                physical = self._unit_to_physical_tf(state_tf, DTYPE)
-                return self._log_prob_nuts_impl(
-                    physical, contexts, tempering, DTYPE
-                )
-        else:
-
-            def log_prob_nuts(physical_params_tf):
-                return self._log_prob_nuts_impl(
-                    physical_params_tf, contexts, tempering, DTYPE
-                )
-
-        adaptive_kernel = self._build_nuts_adaptive_kernel(
-            log_prob_nuts=log_prob_nuts,
-            initial_state=initial_state,
-            DTYPE=DTYPE,
-            tfp=tfp,
-            tf=tf,
-        )
-
-        seed = task.get("seed")
-        show_progress = bool(task.get("enable_progress", True)) and (
-            int(getattr(self, "nuts_progress_interval", 0) or 0) > 0
-        )
-        logger.info(
-            f"NUTS chain {chain_idx + 1}: sampling "
-            f"(results={self.nuts_num_results}, burnin={self.nuts_num_burnin_steps})"
-        )
-
-        samples_np = self._nuts_run_sample_chain(
-            kernel=adaptive_kernel,
-            initial_state=initial_state,
-            num_results=int(self.nuts_num_results),
-            num_burnin_steps=int(self.nuts_num_burnin_steps),
-            seed=seed,
-            chain_idx=chain_idx,
-            show_progress=show_progress,
-            tfp=tfp,
-            tf=tf,
-        )
-        if samples_np.ndim == 1:
-            samples_np = samples_np.reshape(-1, 1)
-
-        if self.nuts_sample_unit_space:
-            samples_physical = np.array(
-                [self._denormalize_unit_vector(samples_np[i]) for i in range(len(samples_np))]
-            )
-        else:
-            samples_physical = samples_np
-
-        chain_log_probs = []
-        chain_blobs = []
-        for sample in samples_physical:
-            try:
-                r = self.emu_pipeline.run_results(sample)
-                chain_log_probs.append(r.post * tempering)
-                chain_blobs.append((r.prior, r.extra))
-            except Exception:
-                chain_log_probs.append(-np.inf)
-                chain_blobs.append(
-                    (-np.inf, [np.nan] * self.pipeline.number_extra)
-                )
-
-        logger.info(
-            f"NUTS chain {chain_idx + 1}: finished "
-            f"({len(samples_physical)} samples, "
-            f"med post={float(np.median(np.asarray(chain_log_probs) / tempering)):.3g})"
-        )
-        return {
-            "chain_idx": chain_idx,
-            "samples": np.asarray(samples_physical, dtype=np.float64),
-            "log_probs": np.asarray(chain_log_probs, dtype=float),
-            "blobs": chain_blobs,
-        }
-
-    def _nuts_run_sample_chain(
-        self,
-        *,
-        kernel,
-        initial_state,
-        num_results: int,
-        num_burnin_steps: int,
-        seed,
-        chain_idx: int,
-        show_progress: bool,
-        tfp,
-        tf,
-    ) -> np.ndarray:
-        """Run ``tfp.mcmc.sample_chain`` with an optional tqdm progress bar.
-
-        A single compiled ``sample_chain`` call cannot update a Python progress
-        bar mid-run, so we advance in chunks of ``nuts_progress_interval``
-        steps, carrying ``previous_kernel_results`` so windowed adaptation
-        continues correctly across chunk boundaries.
-        """
-        from tqdm.auto import tqdm
-
-        chunk = int(getattr(self, "nuts_progress_interval", 0) or 0)
-        total_steps = int(num_burnin_steps) + int(num_results)
-        if (not show_progress) or chunk <= 0 or total_steps <= 0:
-            @tf.function(autograph=False)
-            def _run_all():
-                return tfp.mcmc.sample_chain(
-                    num_results=num_results,
-                    num_burnin_steps=num_burnin_steps,
-                    current_state=initial_state,
-                    kernel=kernel,
-                    trace_fn=None,
-                    seed=seed,
-                )
-
-            samples, _ = _run_all()
-            return np.asarray(samples.numpy())
-
-        # Chunked path with tqdm. Kernel results carry adaptation state across chunks.
-        state = initial_state
-        pkr = None
-        kept = []
-        remaining_burnin = int(num_burnin_steps)
-        remaining_keep = int(num_results)
-        rng = np.random.default_rng(int(seed) if seed is not None else None)
-
-        desc = f"NUTS chain {chain_idx + 1}"
-        position = int(chain_idx) if self.pool is None else None
-        pbar = tqdm(
-            total=total_steps,
-            desc=desc,
-            unit="step",
-            position=position,
-            leave=True,
-            dynamic_ncols=True,
-        )
-        try:
-            while remaining_burnin > 0 or remaining_keep > 0:
-                if remaining_burnin > 0:
-                    n = min(chunk, remaining_burnin)
-                    keep_chunk = False
-                else:
-                    n = min(chunk, remaining_keep)
-                    keep_chunk = True
-
-                chunk_seed = int(rng.integers(0, 2**31 - 1))
-                kwargs = dict(
-                    num_results=n,
-                    num_burnin_steps=0,
-                    current_state=state,
-                    kernel=kernel,
-                    trace_fn=None,
-                    return_final_kernel_results=True,
-                    seed=chunk_seed,
-                )
-                if pkr is not None:
-                    kwargs["previous_kernel_results"] = pkr
-
-                states, _trace, pkr = tfp.mcmc.sample_chain(**kwargs)
-                state = states[-1]
-                if keep_chunk:
-                    kept.append(np.asarray(states.numpy()))
-                    remaining_keep -= n
-                else:
-                    remaining_burnin -= n
-
-                pbar.update(n)
-                pbar.set_postfix(
-                    phase=("burnin" if not keep_chunk else "sample"),
-                    kept=int(num_results) - max(remaining_keep, 0),
-                    refresh=False,
-                )
-        finally:
-            pbar.close()
-
-        if not kept:
-            raise RuntimeError("NUTS produced no retained samples")
-        return np.concatenate(kept, axis=0)
-
-    def _log_prob_nuts_impl(self, physical_params_tf, contexts, tempering, DTYPE,
-                            TF=True):
-        """Differentiable (tempered) log posterior for NUTS.
-
-        Each entry in ``contexts`` is one CosmoSIS likelihood. For
-        ``spectrum_emulators=T``, that likelihood's context is composite: the
-        probe nets fill one theory vector and chi2 uses the full inv-cov
-        (cross-covariance included). Independent chi2 terms are only summed
-        across separate CosmoSIS likelihoods, never across spectra.
-        """
-        import tensorflow as tf
-        from ....runtime.prior import UniformPrior, GaussianPrior, TruncatedGaussianPrior
-
-        if len(physical_params_tf.shape) > 1:
-            physical_params_tf = tf.reshape(physical_params_tf, [-1])
-
-        if contexts and TF:
-            log_like_terms = []
-            for context in contexts:
-                predictions = self._nuts_theory_vector_tf(
-                    physical_params_tf, context, DTYPE
-                )
-                diff = predictions - context["data_vector"]
-                # Full Gaussian chi2 for this likelihood (includes cross-probe
-                # blocks when the theory vector is a composite 3x2pt DV).
-                chi2 = tf.einsum("i,ij,j->", diff, context["inv_covariance"], diff)
-                log_like_terms.append(tf.reshape(-0.5 * chi2, []))
-            log_like = tf.add_n(log_like_terms)
-        else:
-            # Fallback: pipeline likelihood (breaks gradient flow).
-            def get_likelihood(params_tf):
-                try:
-                    params_np = (
-                        params_tf.numpy()
-                        if hasattr(params_tf, "numpy")
-                        else np.array(params_tf)
-                    )
-                    r = self.emu_pipeline.run_results(params_np)
-                    return float(r.like)
-                except Exception:
-                    return -np.inf
-
-            log_like = tf.py_function(
-                func=get_likelihood,
-                inp=[physical_params_tf],
-                Tout=tf.float32,
-            )
-            log_like.set_shape([])
-
-        # Differentiable prior over varied parameters
-        log_prior_terms = []
-
+    def _nuts_diagnostics(self, stats: Dict[str, Any], n_divergent: int,
+                          n_samples: int) -> Dict[str, Any]:
+        """Log and return R-hat, effective sample size and divergences."""
+        stats = stats["Param:0"] if "Param:0" in stats else next(iter(stats.values()))
+        r_hat = np.atleast_1d(np.asarray(stats["r_hat"], dtype=float))
+        n_eff = np.atleast_1d(np.asarray(stats["n_eff"], dtype=float))
+        logger.info("NUTS diagnostics (coordinates as sampled):")
         for i, param in enumerate(self.pipeline.varied_params):
-            param_value = physical_params_tf[i]
-            prior = param.prior
-            limits = param.limits
-
-            in_bounds = tf.logical_and(
-                param_value >= limits[0],
-                param_value <= limits[1],
-            )
-
-            if isinstance(prior, UniformPrior):
-                prior_norm_tf = tf.constant(prior.norm, dtype=DTYPE)
-                prior_log_prob = tf.where(
-                    in_bounds,
-                    prior_norm_tf,
-                    tf.constant(-np.inf, dtype=DTYPE),
-                )
-                log_prior_terms.append(prior_log_prob)
-
-            elif isinstance(prior, (GaussianPrior, TruncatedGaussianPrior)):
-                mu = tf.constant(prior.mu, dtype=DTYPE)
-                sigma2 = tf.constant(prior.sigma2, dtype=DTYPE)
-                norm = tf.constant(prior.norm, dtype=DTYPE)
-                gaussian_log_prob = (
-                    -0.5 * tf.square(param_value - mu) / sigma2 - norm
-                )
-                prior_log_prob = tf.where(
-                    in_bounds,
-                    gaussian_log_prob,
-                    tf.constant(-np.inf, dtype=DTYPE),
-                )
-                log_prior_terms.append(prior_log_prob)
-
-            else:
-                def get_single_prior(params_tf, param_idx):
-                    try:
-                        params_np = (
-                            params_tf.numpy()
-                            if hasattr(params_tf, "numpy")
-                            else np.array(params_tf)
-                        )
-                        param_val = params_np[param_idx]
-                        param_obj = self.pipeline.varied_params[param_idx]
-                        return float(param_obj.evaluate_prior(param_val))
-                    except Exception:
-                        return -np.inf
-
-                prior_log_prob = tf.py_function(
-                    func=lambda p, idx=i: get_single_prior(p, idx),
-                    inp=[physical_params_tf],
-                    Tout=tf.float32,
-                )
-                prior_log_prob.set_shape([])
-                prior_log_prob = tf.stop_gradient(prior_log_prob)
-                log_prior_terms.append(prior_log_prob)
-
-        if log_prior_terms:
-            log_prior = tf.add_n(log_prior_terms)
-        else:
-            log_prior = tf.constant(0.0, dtype=DTYPE)
-
-        log_prior = tf.reshape(log_prior, [])
-        log_post = (log_like + log_prior) * tempering
-        return tf.reshape(log_post, [])
+            logger.info(f"  {str(param):30s} r_hat={r_hat[i]:.3f}  n_eff={n_eff[i]:.0f}")
+        logger.info(f"  divergent transitions: {n_divergent} of {n_samples}")
+        return {
+            "max_r_hat": float(np.nanmax(r_hat)),
+            "min_n_eff": float(np.nanmin(n_eff)),
+            "n_divergent": n_divergent,
+            "n_samples": n_samples,
+        }
 
     def _process_nuts_results(self, tempering: float) -> None:
         """Process NUTS results and update output chains."""

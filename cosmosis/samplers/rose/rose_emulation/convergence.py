@@ -647,10 +647,8 @@ class RoseConvergenceMixin:
         """Run ``final_sampler`` at tempering=1 and return sampling wall time."""
         tempering = 1.0
         sampler = getattr(self, "final_sampler", "emcee")
-        if sampler == "nuts":
+        if sampler in ("nuts", "numpyro"):
             return float(self._run_nuts_sampling(tempering))
-        if sampler == "numpyro":
-            return float(self._run_numpyro_sampling(tempering))
         if sampler == "nautilus":
             return float(self._run_nautilus_sampling(tempering))
         return float(self._run_emcee_sampling(tempering))

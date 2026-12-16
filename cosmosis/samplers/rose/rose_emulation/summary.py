@@ -64,8 +64,36 @@ def _emulator_stability_check(sampler: Any) -> Tuple[str, List[str]]:
     return WARN, lines
 
 
+def _nuts_chain_check(sampler: Any) -> Tuple[str, List[str]]:
+    """Whether the final NUTS chains mixed, from R-hat and divergences."""
+    record = getattr(sampler, "nuts_diagnostics", None)
+    if not record:
+        return NOT_RUN, ["Not run: no final NUTS chain was recorded."]
+    summary = (
+        f"Largest R-hat {record['max_r_hat']:.3f}, smallest effective sample "
+        f"size {record['min_n_eff']:.0f}, {record['n_divergent']} divergent "
+        f"transitions in {record['n_samples']} samples."
+    )
+    problems = []
+    if not record["max_r_hat"] < 1.01:
+        problems.append(
+            "R-hat above 1.01 means the chains disagree: increase "
+            "nuts_num_warmup and nuts_num_samples."
+        )
+    if record["n_divergent"] > 0:
+        problems.append(
+            "Divergent transitions mean NUTS could not follow the posterior "
+            "everywhere: try a higher nuts_target_accept_prob."
+        )
+    if problems:
+        return WARN, [summary] + problems
+    return PASS, [summary]
+
+
 def _final_chain_check(sampler: Any) -> Tuple[str, List[str]]:
-    """Whether the final emcee chain met its autocorrelation criterion."""
+    """Whether the final chain converged (emcee or NUTS)."""
+    if sampler.final_sampler in ("nuts", "numpyro"):
+        return _nuts_chain_check(sampler)
     if sampler.final_sampler != "emcee":
         return NOT_RUN, [
             f"Not checked here for final_sampler = {sampler.final_sampler}; "

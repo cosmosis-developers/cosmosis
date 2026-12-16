@@ -11,10 +11,8 @@ import logging
 from typing import Any, Dict, List
 
 import numpy as np
-import tensorflow as tf
 from sklearn.decomposition import IncrementalPCA
 
-from ..nn_emulator import DTYPE
 from .vector_blocks import iter_bin_pairs
 
 logger = logging.getLogger(__name__)
@@ -96,11 +94,16 @@ def pca_per_bin_transform(emu: Any, data: np.ndarray) -> np.ndarray:
     return (pca_data - emu.y_mean) / emu.y_std
 
 
-def pca_per_bin_backtransform(emu: Any, model_datavector: np.ndarray) -> np.ndarray:
-    """Inverse of :func:`pca_per_bin_transform` (PCA-coeff space → data)."""
+def pca_per_bin_backtransform(emu: Any, model_datavector, xp=np):
+    """Inverse of :func:`pca_per_bin_transform` (PCA-coeff space → data).
+
+    Works with ``xp=jax.numpy`` too, for gradients in the NUTS sampler: each
+    block is reconstructed, the blocks are joined, and one gather puts every
+    mode back in theory-vector order. Modes in no block are zero.
+    """
     if not emu.pca_blocks:
         raise RuntimeError("PCA_per_bin backtransform: pca_blocks missing")
-    coeffs = np.asarray(model_datavector, dtype=float)
+    coeffs = model_datavector
     single = coeffs.ndim == 1
     if single:
         coeffs = coeffs.reshape(1, -1)
@@ -109,49 +112,27 @@ def pca_per_bin_backtransform(emu: Any, model_datavector: np.ndarray) -> np.ndar
         n_modes = int(emu.vector_metadata["size"])
     if n_modes <= 0:
         n_modes = int(max(int(np.max(b["indices"])) for b in emu.pca_blocks) + 1)
-    out = np.zeros((coeffs.shape[0], n_modes), dtype=float)
+
+    parts = []
+    block_indices = []
     offset = 0
     for block in emu.pca_blocks:
         n_comp = int(block["n_comp"])
         c = coeffs[:, offset:offset + n_comp]
-        recon = np.dot(c, block["components"])
-        out[:, block["indices"]] = (
-            recon * block["features_std"] + block["features_mean"]
-        )
+        parts.append(c @ block["components"] * block["features_std"]
+                     + block["features_mean"])
+        block_indices.append(np.asarray(block["indices"], dtype=int).ravel())
         offset += n_comp
     if offset != coeffs.shape[1]:
         raise ValueError(
             f"PCA_per_bin backtransform: expected {offset} coeffs, got {coeffs.shape[1]}"
         )
-    return out[0] if single else out
 
-
-def pca_per_bin_backtransform_tf(
-    emu: Any, pred_intermediate: "tf.Tensor", dtype=None
-) -> "tf.Tensor":
-    """TF inverse of per-bin-pair PCA.
-
-    Bin-pair blocks are a contiguous partition of the flat theory vector in
-    metadata order, so reconstructed segments are concatenated.
-    """
-    if dtype is None:
-        dtype = DTYPE
-    if not emu.pca_blocks:
-        raise RuntimeError("PCA_per_bin TF backtransform: pca_blocks missing")
-
-    single = len(pred_intermediate.shape) == 1
-    coeffs = (
-        tf.expand_dims(pred_intermediate, 0) if single else pred_intermediate
-    )
-    parts = []
-    offset = 0
-    for block in emu.pca_blocks:
-        n_comp = int(block["n_comp"])
-        c = coeffs[:, offset:offset + n_comp]
-        components = tf.constant(block["components"], dtype=dtype)
-        feat_std = tf.constant(block["features_std"], dtype=dtype)
-        feat_mean = tf.constant(block["features_mean"], dtype=dtype)
-        parts.append(tf.matmul(c, components) * feat_std + feat_mean)
-        offset += n_comp
-    out = tf.concat(parts, axis=-1)
+    # Column of the joined blocks that holds each mode; the extra last
+    # column of zeros fills modes that no block covers.
+    joined = np.concatenate(block_indices)
+    source = np.full(n_modes, joined.size, dtype=int)
+    source[joined] = np.arange(joined.size)
+    parts.append(xp.zeros((coeffs.shape[0], 1)))
+    out = xp.concatenate(parts, axis=1)[:, source]
     return out[0] if single else out

@@ -214,9 +214,8 @@ setuptools.setup(name = 'cosmosis',
     scripts = scripts,
     install_requires = requirements,
     extras_require = {
-        # The ROSE emulator sampler. tf-keras is needed because ROSE does not
-        # support Keras 3 yet (set TF_USE_LEGACY_KERAS=1 at run time).
-        "rose": ["tensorflow", "tf-keras", "tqdm"],
+        # The ROSE emulator sampler; numpyro is for final_sampler = nuts
+        "rose": ["jax", "optax", "numpyro", "tqdm"],
     },
     cmdclass={
         "build_cosmosis": build_cosmosis,

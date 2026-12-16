@@ -32,6 +32,7 @@ from .rose_emulation.summary import write_run_summary
 from .rose_emulation.checkpoint import (
     save_checkpoint,
     load_checkpoint,
+    restore_random_state,
     EVALUATED,
     COMPLETE,
 )
@@ -185,6 +186,7 @@ class RoseSampler(
             if self.emu_pipeline is None:
                 # First round, or the first round after resuming
                 self.compute_fiducial_setup_emu_pipeline()
+            restore_random_state(self)
             if self._round_evaluated:
                 # Resumed after this round's pipeline evaluations
                 logger.info("Using this round's training points from the checkpoint")
@@ -230,12 +232,9 @@ class RoseSampler(
                 "loop already produced the last untempered chain."
             )
             time_sampling_s = 0.0
-        elif is_final_iteration and self.final_sampler == "nuts":
-            logger.info("Using NUTS for final iteration")
+        elif is_final_iteration and self.final_sampler in ("nuts", "numpyro"):
+            logger.info("Using NUTS (NumPyro) for final iteration")
             time_sampling_s = self._run_nuts_sampling(tempering)
-        elif is_final_iteration and self.final_sampler == "numpyro":
-            logger.info("Using NumPyro (jax2tf) NUTS for final iteration")
-            time_sampling_s = self._run_numpyro_sampling(tempering)
         elif is_final_iteration and self.final_sampler == "nautilus":
             logger.info("Using Nautilus for final iteration")
             time_sampling_s = self._run_nautilus_sampling(tempering)

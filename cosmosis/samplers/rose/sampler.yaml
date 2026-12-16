@@ -45,23 +45,21 @@ explanation: >
     emulators for different likelihoods can be combined that way.
 
     Options marked "Advanced" rarely need changing. Options marked
-    "nautilus", "NUTS" or "NumPyro" only apply when final_sampler selects
-    that sampler. Options marked "3x2pt" are extras for tomographic 3x2pt
+    "nautilus" or "NUTS" only apply when final_sampler selects that
+    sampler. Options marked "3x2pt" are extras for tomographic 3x2pt
     data vectors. Options that say they can be set per likelihood also accept
     a list such as "lsst:signed_log_norm desi:norm", with "default:VALUE"
     for likelihoods not listed.
 
 installation: >
-    ROSE needs TensorFlow and scikit-learn, and emcee for sampling:
+    ROSE trains its networks with JAX and optax, and uses numpyro for
+    final_sampler = nuts:
 
     pip install "cosmosis[rose]"
 
-    ROSE does not support Keras 3 yet, so with recent TensorFlow versions
-    set the environment variable TF_USE_LEGACY_KERAS=1 before running
-    cosmosis (this uses the tf-keras package installed above).
-
-    The optional final samplers need nautilus-sampler (final_sampler =
-    nautilus), tensorflow-probability (nuts), or numpyro and jax (numpyro).
+    or with conda, "conda install -c conda-forge jax optax numpyro tqdm".
+    To train on a GPU, install a GPU build of JAX as described in the JAX
+    documentation.
 
 params:
     # Basic options
@@ -69,7 +67,7 @@ params:
     iterations: "(integer; default=4) Basic. Number of rounds of training and sampling"
     initial_size: "(integer; default=300 x number of parameters, at least 1000) Basic. Number of full-pipeline evaluations in the first round"
     resample_size: "(integer; default=initial_size/2) Basic. Number of new full-pipeline evaluations in each later round"
-    final_sampler: "(string; default=emcee) Basic. Sampler for the final round: emcee, nautilus, nuts or numpyro"
+    final_sampler: "(string; default=emcee) Basic. Sampler for the final round: emcee, nautilus or nuts. numpyro is an older name for nuts"
     save_dir: "(string; default=OUTPUT.rose_output) Basic. Directory for models, training sets and diagnostics"
     save_output: "(string; default=all) Basic. What to keep in save_dir: all, last (final model only) or none"
     trained_before: "(bool; default=F) Basic. Load a previously trained emulator from load_emu_filename instead of training"
@@ -155,31 +153,17 @@ params:
     nautilus_n_like_max: "(integer; default=no limit) nautilus. Maximum number of likelihood evaluations"
     nautilus_discard_exploration: "(bool; default=T) nautilus. Discard points from the exploration phase"
 
-    # NUTS (final_sampler = nuts)
-    nuts_num_results: "(integer; default=2000) NUTS. Number of samples per chain"
-    nuts_num_burnin_steps: "(integer; default=1000) NUTS. Number of burn-in steps"
-    nuts_num_adaptation_steps: "(integer; default=1000) NUTS. Number of step-size and mass-matrix adaptation steps"
-    nuts_num_chains: "(integer; default=1) NUTS. Number of chains"
-    nuts_step_size: "(float; default=0.05) NUTS. Initial step size"
-    nuts_use_fixed_step_size: "(bool; default=F) NUTS. Use nuts_fixed_step_size with no adaptation"
-    nuts_fixed_step_size: "(float; default=0.3) NUTS. Step size when nuts_use_fixed_step_size is set"
-    nuts_max_tree_depth: "(integer; default=12) NUTS. Maximum tree depth. Lower it if sampling is slow"
-    nuts_max_energy_diff: "(float; default=1000.0) NUTS. Energy change counted as a divergence"
-    nuts_target_accept_prob: "(float; default=0.8) NUTS. Target acceptance probability"
-    nuts_mass_matrix: "(string; default=diagonal) NUTS. Mass matrix: none, diagonal (adapted) or dense (from the previous chain)"
-    nuts_sample_unit_space: "(bool; default=T) NUTS. Sample in the unit cube rather than the physical parameters"
-    nuts_pilot_chain: "(string; default='') NUTS. Chain file used for the starting point and mass matrix when trained_before is set"
-    nuts_unrolled_leapfrog_steps: "(integer; default=1) NUTS. Leapfrog steps compiled into one operation"
-    nuts_parallel_iterations: "(integer; default=10) NUTS. TensorFlow parallel iterations for building the tree"
-    nuts_progress_interval: "(integer; default=100) NUTS. Steps per progress-bar update. 0 disables the bar"
-
-    # NumPyro (final_sampler = numpyro)
-    numpyro_num_warmup: "(integer; default=1000) NumPyro. Number of warm-up steps"
-    numpyro_num_samples: "(integer; default=2000) NumPyro. Number of samples per chain"
-    numpyro_num_chains: "(integer; default=4) NumPyro. Number of chains"
-    numpyro_target_accept_prob: "(float; default=0.8) NumPyro. Target acceptance probability"
-    numpyro_max_tree_depth: "(integer; default=10) NumPyro. Maximum tree depth"
-    numpyro_sample_unit_space: "(bool; default=T) NumPyro. Sample in the unit cube rather than the physical parameters"
-    numpyro_progress_bar: "(bool; default=T) NumPyro. Show a progress bar"
-    numpyro_chain_method: "(string; default=parallel) NumPyro. How to run several chains: parallel, sequential or vectorized"
-    numpyro_pilot_chain: "(string; default=nuts_pilot_chain) NumPyro. Chain file used for the starting point and mass matrix when trained_before is set"
+    # NUTS (final_sampler = nuts). This uses NumPyro, differentiating
+    # through the emulators. Older names starting numpyro_ still work.
+    nuts_num_warmup: "(integer; default=1000) NUTS. Number of warm-up steps per chain, during which the step size and mass matrix are adapted"
+    nuts_num_samples: "(integer; default=2000) NUTS. Number of samples per chain after warm-up"
+    nuts_num_chains: "(integer; default=4) NUTS. Number of chains"
+    nuts_chain_method: "(string; default=vectorized) NUTS. How to run several chains: vectorized, sequential or parallel. parallel puts each chain on its own CPU device"
+    nuts_target_accept_prob: "(float; default=0.8) NUTS. Target acceptance probability for step-size adaptation"
+    nuts_max_tree_depth: "(integer; default=10) NUTS. Maximum tree depth. Lower it if sampling is slow"
+    nuts_step_size: "(float; default=1.0) NUTS. Initial step size"
+    nuts_use_fixed_step_size: "(bool; default=F) NUTS. Keep nuts_step_size fixed instead of adapting it"
+    nuts_mass_matrix: "(string; default=dense) NUTS. Mass matrix: none, diagonal or dense. diagonal and dense start from the previous round's chain and are adapted during warm-up. dense suits correlated parameters"
+    nuts_sample_unit_space: "(bool; default=T) NUTS. Sample in the unit cube rather than the physical parameters. Supports uniform and Gaussian priors"
+    nuts_pilot_chain: "(string; default='') NUTS. Chain file used for the starting points and mass matrix when trained_before is set"
+    nuts_progress_bar: "(bool; default=T) NUTS. Show a progress bar"

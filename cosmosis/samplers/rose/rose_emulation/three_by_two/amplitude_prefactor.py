@@ -414,12 +414,14 @@ class BlockAmplitudePrefactor:
             A = np.broadcast_to(A, y.shape)
         return y * A
 
-    def factors_tf(self, physical_params_tf, param_index: Dict[str, int], dtype):
-        """TensorFlow amplitude vector of shape (n_modes,) for a 1D param vector."""
-        import tensorflow as tf
+    def factors_vector(self, params, param_index: Dict[str, int], xp=np):
+        """Amplitude vector of shape (n_modes,) for a 1D parameter vector.
 
+        ``param_index`` maps parameter names to positions in ``params``. With
+        ``xp=jax.numpy`` this is differentiable, for the NUTS sampler.
+        """
         def _get(key: str):
-            return physical_params_tf[param_index[key]]
+            return params[param_index[key]]
 
         if self.amp_family == "s8":
             if self.s8_key is not None:
@@ -430,7 +432,7 @@ class BlockAmplitudePrefactor:
                     sigma8_sq = s8p * s8p
                 else:
                     om = _get(self.omega_m_key)
-                    sigma8_sq = s8_sq / tf.maximum(om / 0.3, _AMP_FLOOR)
+                    sigma8_sq = s8_sq / xp.maximum(om / 0.3, _AMP_FLOOR)
             else:
                 s8p = _get(self.sigma8_key)
                 sigma8_sq = s8p * s8p
@@ -438,16 +440,15 @@ class BlockAmplitudePrefactor:
                 s8_sq = sigma8_sq * (om / 0.3)
         else:
             log_as = _get(self.log_as_key)
-            As_1e9 = (tf.exp(log_as) * 1e-10) / 1e-9
+            As_1e9 = (xp.exp(log_as) * 1e-10) / 1e-9
             om = _get(self.omega_m_key) if self.omega_m_key else 1.0
             s8_sq = As_1e9 * (om / 0.3)
             sigma8_sq = As_1e9
 
-        ones = tf.ones([self.n_modes], dtype=dtype)
-        A = ones
+        A = xp.ones(self.n_modes)
 
         if np.any(self.wl_mask):
-            mask = tf.constant(self.wl_mask, dtype=dtype)
+            mask = np.asarray(self.wl_mask, dtype=float)
             A = A * (1.0 - mask) + mask * s8_sq
 
         if np.any(self.xc_mask):
@@ -456,7 +457,7 @@ class BlockAmplitudePrefactor:
                 sel = self.xc_mask & (self.bin1 == b)
                 if not np.any(sel):
                     continue
-                mask = tf.constant(sel, dtype=dtype)
+                mask = np.asarray(sel, dtype=float)
                 amp = _get(key) * xc_matter
                 A = A * (1.0 - mask) + mask * amp
 
@@ -466,9 +467,9 @@ class BlockAmplitudePrefactor:
                     sel = self.gc_mask & (self.bin1 == i) & (self.bin2 == j)
                     if not np.any(sel):
                         continue
-                    mask = tf.constant(sel, dtype=dtype)
+                    mask = np.asarray(sel, dtype=float)
                     amp = _get(key_i) * _get(key_j) * sigma8_sq
                     A = A * (1.0 - mask) + mask * amp
 
-        return tf.maximum(A, _AMP_FLOOR)
+        return xp.maximum(A, _AMP_FLOOR)
 
