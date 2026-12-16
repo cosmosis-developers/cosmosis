@@ -212,6 +212,48 @@ class ImportanceProcessor(WeightedMetropolisProcessor):
 		statistics.Citations,		
 		]
 
+class RoseProcessor(WeightedMetropolisProcessor):
+	"""
+	The final chain of the ROSE emulator sampler. Its burn-in has already
+	been removed. It is equal-weight, except with final_sampler = nautilus,
+	when it has a log_weight column.
+	"""
+	sampler = "rose"
+	elements = [
+		plots.WeightedMetropolisPlots,
+		statistics.WeightedMetropolisStatistics,
+		statistics.WeightedMetropolisHastingsCovariance,
+		statistics.Citations,
+	]
+
+	def load_chain(self, ini):
+		super().load_chain(ini)
+		# In the final chain tempered_post is the same as post, and it
+		# should not be plotted as a parameter.
+		if "tempered_post" in self.colnames:
+			i = self.colnames.index("tempered_post")
+			del self.colnames[i]
+			self.data = [np.delete(d, i, axis=1) for d in self.data]
+			self.data_stacked = np.concatenate(self.data).T
+
+	def reduced_col(self, name, stacked=True):
+		return self.get_col(name, stacked=stacked)
+
+	def weight_col(self):
+		if hasattr(self, "_weight_col"):
+			return self._weight_col
+		if self.has_col("log_weight"):
+			logw = self.reduced_col("log_weight").copy()
+			w = np.exp(logw - np.nanmax(logw))
+		elif self.has_col("weight"):
+			w = self.reduced_col("weight").copy()
+			w = w / np.nanmax(w)
+		else:
+			w = np.ones(len(self))
+		self._weight_col = w
+		return w
+
+
 class GridProcessor(PostProcessor):
 	elements=[
 		plots.GridPlots1D,
