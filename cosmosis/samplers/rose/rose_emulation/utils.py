@@ -8,7 +8,7 @@ the ROSE sampler implementation.
 import os
 import errno
 import logging
-from typing import Optional, Tuple, Union, Any
+from typing import Any, Optional
 
 import numpy as np
 
@@ -50,10 +50,6 @@ def get_sampler(model_path: Any = None, ensure_emulator: bool = True) -> Any:
 # optimised for 3x2pt with C_ell ~1e-11-1e-9
 SIGNED_LOG_NORM_TRANSFORM_SCALE = 1e-7  #1e-10
 
-# Sentinel used to detect "no emulator has been loaded yet on this process".
-_UNSET_EMU_PATH = object()
-
-
 def parse_bool_flag(raw: Any, option_name: str) -> bool:
     """Parse a T/F style ini value (global or one likelihood's) to a bool."""
     if raw is None:
@@ -78,28 +74,25 @@ def _ensure_emulator(sampler: Any, model_path: Optional[str]) -> None:
     Because the master retrains the emulator every iteration -- and, when
     ``kl_convergence = T``, again during the final-stage holdout retrain loop --
     a worker that loaded an emulator once must *reload* it whenever
-    the master moves on to a new model. We track the path of the emulator this
-    process last loaded in ``sampler._loaded_emu_path`` and reload whenever the
+    the master moves on to a new model. ``sampler.emulators.loaded_path``
+    records the path this process last loaded, and it reloads whenever the
     requested ``model_path`` differs from it.
 
-    ``model_path`` is the per-iteration model directory (written by
-    ``train_emulator``) for from-scratch runs, or ``None`` for a pre-trained
-    emulator (in which case ``load_emulator(None)`` uses ``load_emu_filename``).
+    ``model_path`` is the per-iteration model directory for from-scratch
+    runs, or ``None`` for a pre-trained emulator (which then loads
+    ``load_emu_filename``).
     """
-    if sampler.emu_pipeline is None:
-        logger.warning("emu_pipeline is not initialized, setting it up now")
-        sampler.compute_fiducial_setup_emu_pipeline()
-        sampler.load_emulator(model_path)
-        sampler._loaded_emu_path = model_path
+    if sampler.emulated is None:
+        logger.warning("The emulated pipeline is not set up yet; setting it up now")
+        sampler.setup_emulation()
+    elif sampler.emulators.loaded_path == model_path:
         return
-
-    if getattr(sampler, "_loaded_emu_path", _UNSET_EMU_PATH) != model_path:
+    else:
         logger.info(
-            "Emulator on this process is out of date (had %r, need %r); reloading",
-            getattr(sampler, "_loaded_emu_path", None), model_path,
+            f"Emulator on this process is out of date (had {sampler.emulators.loaded_path!r}, need {model_path!r}); reloading",
         )
-        sampler.load_emulator(model_path)
-        sampler._loaded_emu_path = model_path
+    sampler.emulators.load(model_path)
+    sampler.emulators.loaded_path = model_path
 
 
 def mkdir(path: str) -> None:
@@ -127,102 +120,6 @@ def mkdir(path: str) -> None:
             raise ValueError(f"Failed to create directory {path}: {error}")
 
 
-def task(p: np.ndarray, sampler: Any, return_all: bool = False) -> Optional[Union[Tuple, Any]]:
-    """Execute pipeline for given parameters and extract relevant data vectors.
-    
-    This function runs the full cosmological pipeline for a given parameter vector
-    and extracts the theory predictions, data vectors, and likelihood information
-    needed for emulator training or MCMC sampling.
-    
-    The theory/data vectors are grouped per-likelihood so that independent
-    emulators can be trained for each likelihood. The grouping key is:
-    - the ``base_key`` (likelihood name) when scanning ``data_vector/*_theory``
-      entries (e.g. ``desi_bao``, ``lsst``);
-    - the ``key`` string when ``sampler.keys`` is set (user-specified outputs).
-    
-    Args:
-        p: Parameter vector to evaluate
-        sampler: RoseSampler instance (needed for pipeline and keys)
-        return_all: If True, return additional data for emulator training
-                   (covariance matrices, error vectors, etc.)
-                   
-    Returns:
-        If return_all=False: (likelihood, data_vectors_theory, prior, posterior)
-          where data_vectors_theory is a dict {likelihood_name: np.ndarray}
-        If return_all=True: (likelihood, data_vectors_theory, data_vectors,
-                           inv_covariance, error_vectors, block)
-          where all four vector containers are dicts keyed by likelihood name.
-          data_vectors and inv_covariance only contain entries for likelihoods
-          whose {base_key}_data / {base_key}_inverse_covariance blocks were found.
-        None if pipeline execution failed
-    """
-    r = sampler.pipeline.run_results(p)
-    block = r.block
-    if block is None:
-        logger.warning(f"(Within Task) Pipeline execution failed for parameters: {p}")
-        return None
-
-    data_vectors_theory: dict[str, np.ndarray] = {}
-    data_vectors: dict[str, np.ndarray] = {}
-    error_vectors: dict[str, np.ndarray] = {}
-    data_inv_covariance: dict[str, np.ndarray] = {}
-
-    if sampler.keys:
-        # User has specified which keys to emulate: use `key` as the likelihood id
-        for sec, key in sampler.keys:
-            value = block[sec, key]
-            if isinstance(value, (int, float)):
-                data_vectors_theory[key] = np.array([value])
-            else:
-                data_vectors_theory[key] = np.asarray(value)
-
-        if return_all:
-            if sampler.error_keys:
-                if len(sampler.error_keys) != len(sampler.keys):
-                    raise ValueError(
-                        f"error_keys length ({len(sampler.error_keys)}) must match "
-                        f"keys length ({len(sampler.keys)})"
-                    )
-                for (_, out_key), (sec, err_key) in zip(sampler.keys, sampler.error_keys):
-                    error_vectors[out_key] = np.asarray(block[sec, err_key])
-            else:
-                for name, d in data_vectors_theory.items():
-                    error_vectors[name] = np.ones_like(d)
-    else:
-        # Group by likelihood (base_key) from the data_vector section
-        for sec, key in block.keys(section="data_vector"):
-            if not key.endswith("_theory"):
-                continue
-            base_key = key[:-7]  # Remove '_theory' suffix
-            data_vectors_theory[base_key] = np.asarray(r.block[sec, key])
-
-            if return_all:
-                try:
-                    covmat = block[sec, base_key + "_covariance"]
-                    error_vectors[base_key] = np.sqrt(np.diag(covmat))
-                    data_inv_covariance[base_key] = block[sec, base_key + "_inverse_covariance"]
-                    data_vectors[base_key] = block[sec, base_key + "_data"]
-                except KeyError as e:
-                    logger.warning(f"Missing covariance data for {base_key}: {e}")
-                    error_vectors[base_key] = np.ones_like(data_vectors_theory[base_key])
-
-    if return_all:
-        if set(error_vectors.keys()) != set(data_vectors_theory.keys()):
-            raise ValueError(
-                f"Mismatch between error vectors ({sorted(error_vectors)}) "
-                f"and theory vectors ({sorted(data_vectors_theory)})"
-            )
-        return r.like, data_vectors_theory, data_vectors, data_inv_covariance, error_vectors, r.block
-    else:
-        return r.like, data_vectors_theory, r.prior, r.post
-
-
-def task_wrapper(p: np.ndarray) -> Any:
-    """Run :func:`task` on the full pipeline; a module-level function so that
-    it can be sent to pool workers."""
-    return task(p, get_sampler(ensure_emulator=False))
-
-
 def log_probability_function(u: np.ndarray, tempering: float, model_path: Optional[str] = None):
     """Log probability function using emulated pipeline.
     
@@ -245,14 +142,15 @@ def log_probability_function(u: np.ndarray, tempering: float, model_path: Option
     except ValueError:
         # Parameters outside prior bounds
         return (-np.inf, (-np.inf, [np.nan for i in range(sampler.pipeline.number_extra)]))
-    # Run emulated pipeline
-    r = sampler.emu_pipeline.run_results(p)
+    r = sampler.emulated.run(p)
     return tempering * r.post, (r.prior, r.extra)
 
 def log_probability_function_nautilus(p, model_path=None):
     sampler = get_sampler(model_path)
-    r = sampler.emu_pipeline.run_results(p)
-    log_prob, blobs =  r.post, (r.prior, r.extra)
+    r = sampler.emulated.run(p)
+    # The prior is applied by prior_transform, so nautilus samples
+    # likelihood x prior; post = like + prior is formed afterwards.
+    log_prob, blobs = r.like, (r.prior, r.extra)
     # Flatten blobs to match cosmosis nautilus format
     if blobs is None:
         return log_prob

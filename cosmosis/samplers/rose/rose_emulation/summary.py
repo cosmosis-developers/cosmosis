@@ -23,13 +23,13 @@ def _emulator_accuracy_check(sampler: Any) -> Tuple[str, List[str]]:
     results = getattr(sampler, "convergence_results", None) or {}
     dchi2 = results.get("delta_chi2")
     if not dchi2 or "mad_r" not in dchi2:
-        if sampler.trained_before:
+        if sampler.settings.emulation.trained_before:
             why = "a pre-trained emulator was loaded"
         else:
             why = "there were no held-out test points (final_test_size = 0)"
         return NOT_RUN, [f"Not run because {why}."]
 
-    threshold = float(sampler.delta_chi2_mad_threshold)
+    threshold = float(sampler.settings.convergence.delta_chi2_mad_threshold)
     lines = [
         f"On {dchi2.get('n_valid', '?')} held-out full-pipeline points, the "
         f"chi^2 errors have median {dchi2['median']:.3g} and median "
@@ -50,7 +50,7 @@ def _emulator_stability_check(sampler: Any) -> Tuple[str, List[str]]:
     record = getattr(sampler, "last_emulator_kl", None)
     if not record or not math.isfinite(record["kl"]):
         return NOT_RUN, ["Not run: there was no earlier emulator to compare with."]
-    threshold = float(sampler.kl_threshold)
+    threshold = float(sampler.settings.convergence.kl_threshold)
     lines = [
         f"The KL divergence between the posteriors of the last two emulators "
         f"is {record['kl']:.3g} (threshold {threshold:.3g}).",
@@ -64,9 +64,8 @@ def _emulator_stability_check(sampler: Any) -> Tuple[str, List[str]]:
     return WARN, lines
 
 
-def _nuts_chain_check(sampler: Any) -> Tuple[str, List[str]]:
+def _nuts_chain_check(record: dict) -> Tuple[str, List[str]]:
     """Whether the final NUTS chains mixed, from R-hat and divergences."""
-    record = getattr(sampler, "nuts_diagnostics", None)
     if not record:
         return NOT_RUN, ["Not run: no final NUTS chain was recorded."]
     summary = (
@@ -92,14 +91,16 @@ def _nuts_chain_check(sampler: Any) -> Tuple[str, List[str]]:
 
 def _final_chain_check(sampler: Any) -> Tuple[str, List[str]]:
     """Whether the final chain converged (emcee or NUTS)."""
-    if sampler.final_sampler in ("nuts", "numpyro"):
-        return _nuts_chain_check(sampler)
-    if sampler.final_sampler != "emcee":
+    final_sampler = sampler.settings.final_sampler
+    chain = sampler.chain
+    record = chain.diagnostics if chain is not None and chain.sampler == final_sampler else None
+    if final_sampler == "nuts":
+        return _nuts_chain_check(record)
+    if final_sampler != "emcee":
         return NOT_RUN, [
-            f"Not checked here for final_sampler = {sampler.final_sampler}; "
+            f"Not checked here for final_sampler = {final_sampler}; "
             "see that sampler's own output."
         ]
-    record = getattr(sampler, "emcee_convergence", None)
     if not record or record["tempering"] != 1.0:
         return NOT_RUN, ["Not run: no final emcee chain was recorded."]
     if record["converged"]:
@@ -134,7 +135,7 @@ def run_summary_lines(sampler: Any) -> List[str]:
     for title, (status, details) in checks:
         lines.append(f"{title}: {status}")
         lines.extend("    " + line for line in details)
-    if sampler.save_output:
+    if sampler.settings.output.save_output:
         lines.append(f"Models, diagnostics and plots are in {sampler.save_dir}")
     lines.append("=" * 60)
     return lines
@@ -145,7 +146,7 @@ def write_run_summary(sampler: Any) -> None:
     lines = run_summary_lines(sampler)
     text = "\n".join(lines) + "\n"
     print(text)
-    if sampler.save_output:
+    if sampler.settings.output.save_output:
         path = os.path.join(sampler.save_dir, "rose_summary.txt")
         with open(path, "w") as f:
             f.write(text)

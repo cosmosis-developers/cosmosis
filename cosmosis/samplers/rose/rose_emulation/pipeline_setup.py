@@ -1,108 +1,134 @@
 """
-Pipeline setup and configuration for ROSE sampler.
+The emulated pipeline: the CosmoSIS pipeline in which emulators replace the
+slow modules.
 
-This module contains methods for setting up the emulated pipeline and
-configuring the integration between the emulator and CosmoSIS pipeline.
+There are two ways to build it:
+
+* Whole-pipeline emulation (the default). ROSE finds the module that wrote
+  each ``data_vector/NAME_theory`` value, and the emulated pipeline is an
+  :class:`EmulatorModule` followed by copies of those likelihood modules,
+  patched to read the emulated theory vector instead of computing it.
+* Partial emulation (``last_emulated_module`` with ``keys``). The emulated
+  pipeline is an :class:`EmulatorModule` writing ``keys``, followed by the
+  modules after ``last_emulated_module``, unchanged.
+
+Either way, an optional ``prior_module`` is run first.
 """
 
 import logging
-import types
 import copy
-from typing import Any
+import types
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from ....runtime import LikelihoodPipeline
 from .emulator_module import EmulatorModule
-from .utils import task
-
+from .evaluation import evaluate_fiducial
+from .settings import EmulationSettings
 
 logger = logging.getLogger(__name__)
 
 
-class RosePipelineSetupMixin:
-    """Mixin class providing pipeline setup methods for RoseSampler."""
+class EmulatedPipeline:
+    """The emulated pipeline, and what the full one gave at the fiducial point.
 
-    def _extract_vector_metadata(self, block: Any) -> dict[str, dict[str, Any]]:
-        """Extract per-likelihood metadata from data_vector block entries.
+    Attributes:
+        likelihood_names: The emulated quantities, one emulator each, in order
+        sizes: The length of each emulated quantity
+        data, inv_cov: Data vector and inverse covariance of each likelihood
+            that has them (whole-pipeline emulation only)
+        fiducial_errors: Standard deviation of each element of each quantity
+        vector_metadata: Per-likelihood bin and angle labels of each element,
+            used by the 3x2pt options and to remap reloaded emulators
+        fixed_vector: The ``fixed_keys`` values at the fiducial point
+        pipeline: The emulated LikelihoodPipeline
+        module: Its EmulatorModule
+    """
 
-        The metadata is keyed by likelihood name (``base_key``), aligned with
-        the dicts returned by ``utils.task`` when ``sampler.keys`` is not set.
-        """
-        metadata: dict[str, dict[str, Any]] = {}
-        for sec, key in block.keys(section="data_vector"):
-            if not key.endswith("_theory"):
-                continue
-            base_key = key[:-7]
-            angle_key = base_key + "_angle"
-            bin1_key = base_key + "_bin1"
-            bin2_key = base_key + "_bin2"
-            name_key = base_key + "_name"
+    def __init__(self, pipeline: Any, settings: EmulationSettings, chi2_cut_off: float):
+        logger.info("Computing fiducial data vector and setting up emulated pipeline")
+        self.full_pipeline = pipeline
+        self.settings = settings
 
-            item = {
-                "base_key": base_key,
-                "size": int(np.asarray(block[sec, key]).size),
-            }
+        fiducial = evaluate_fiducial(
+            pipeline, settings.keys, settings.error_keys, pipeline.start_vector()
+        )
+        if not fiducial.theory:
+            raise ValueError(
+                "ROSE found no theory vectors to emulate: no module in the "
+                "pipeline wrote a data_vector/NAME_theory value. Likelihood "
+                "modules built on GaussianLikelihood only write it if their "
+                "likelihood_only option is F (the default), so check that "
+                "likelihood_only is not set to T. Otherwise, set "
+                "last_emulated_module and keys to say what to emulate."
+            )
+        block = fiducial.block
+        self.likelihood_names: List[str] = list(fiducial.theory.keys())
+        self.sizes: Dict[str, int] = {n: int(len(v)) for n, v in fiducial.theory.items()}
+        self.data = fiducial.data
+        self.inv_cov = fiducial.inv_cov
+        self.fiducial_errors = {n: np.asarray(v) for n, v in fiducial.errors.items()}
+        self.vector_metadata = _extract_vector_metadata(block)
+        logger.info(
+            f"Fiducial data vectors per likelihood: "
+            f"{[(n, self.sizes[n]) for n in self.likelihood_names]} "
+            f"(total size={sum(self.sizes.values())})"
+        )
 
-            if (
-                block.has_value(sec, angle_key)
-                and block.has_value(sec, bin1_key)
-                and block.has_value(sec, bin2_key)
-            ):
-                item["angle"] = np.asarray(block[sec, angle_key]).astype(float)
-                item["bin1"] = np.asarray(block[sec, bin1_key]).astype(int)
-                item["bin2"] = np.asarray(block[sec, bin2_key]).astype(int)
+        fixed_inputs = {(sec, key): block[sec, key] for (sec, key) in settings.fixed_keys}
+        logger.info(f"Fixed inputs: {list(fixed_inputs.keys())}")
+        self.fixed_vector = _fixed_vector(block, settings.fixed_keys)
+        _log_fiducial_chi2(block, chi2_cut_off)
 
-            # Per-element spectrum name (shear_cl / galaxy_shear_cl / galaxy_cl).
-            # Needed for block-wise amplitude_prefactor; absent or placeholder on
-            # CosmoSIS <= 3.19.
-            if block.has_value(sec, name_key):
-                raw_name = block[sec, name_key]
-                name_arr = np.asarray(raw_name)
-                if name_arr.dtype.kind in ("U", "S", "O") and name_arr.size == item["size"]:
-                    item["name"] = name_arr.astype(str)
-                elif name_arr.size == item["size"]:
-                    item["name"] = name_arr
-                else:
-                    logger.warning(
-                        "data_vector/%s has unexpected shape %s (expected %d); "
-                        "not storing spectrum names.",
-                        name_key, getattr(name_arr, "shape", None), item["size"],
-                    )
+        self.module = EmulatorModule.as_module("emulator")
+        modules = self._emulated_modules(block)
+        logger.info(f"Emulated modules: {[m.name for m in modules]}")
 
-            metadata[base_key] = item
+        logger.info("Creating emulated pipeline")
+        self.pipeline = LikelihoodPipeline(
+            pipeline.options, modules=modules, values=pipeline.values_file
+        )
+        self.module.data.set_emulator_info({
+            "fixed_inputs": fixed_inputs,
+            "pipeline": pipeline,
+            "outputs": settings.keys,
+            "sizes": self.sizes,
+            "likelihood_names": self.likelihood_names,
+            "output_indices": {name: None for name in self.likelihood_names},
+        })
+        logger.info("Emulated pipeline setup complete")
 
-        return metadata
-    
-    def inject_emulator_into_likemodule(self, module: Any, like_name: str) -> None:
-        """Make a likelihood module read its theory vector from the emulator.
+    def _emulated_modules(self, block: Any) -> list:
+        full_modules = self.full_pipeline.modules
+        module_names = [m.name for m in full_modules]
+        logger.info(f"Pipeline modules: {module_names}")
 
-        The module's ``extract_theory_points`` is replaced so that it returns
-        ``data_vector/{like_name}_theory_emulated``, which
-        :class:`EmulatorModule` writes. This only works for likelihoods built
-        as classes with an ``extract_theory_points`` method, such as
-        ``GaussianLikelihood`` subclasses.
+        last = self.settings.last_emulated_module
+        if last:
+            if last not in module_names:
+                raise ValueError(f"Module '{last}' not found in pipeline")
+            # Partial emulation: the emulator, then the rest of the pipeline
+            modules = [self.module, *full_modules[module_names.index(last) + 1:]]
+        else:
+            # Whole-pipeline emulation: the emulator supplies the theory
+            # vector each likelihood module would compute, so run patched
+            # copies of the likelihood modules after it.
+            patched = []
+            for module, like_name in self._find_likelihood_modules(block):
+                m_copy = copy.copy(module)
+                _read_theory_from_emulator(m_copy, like_name)
+                patched.append(m_copy)
+            modules = [self.module, *patched]
 
-        Args:
-            module: Likelihood module to modify
-            like_name: Name of the likelihood this module computes
-        """
-        original_setup = module.setup_function
-        key = f"{like_name}_theory_emulated"
-
-        def setup_wrapper(config):
-            instance = original_setup(config)
-            if not hasattr(instance, "extract_theory_points"):
-                raise ValueError(
-                    f"ROSE cannot emulate the full pipeline for module "
-                    f"'{module.name}': it has no extract_theory_points method. "
-                    "Set last_emulated_module and keys instead."
-                )
-            def emulated_extract_theory_points(self, block):
-                return block["data_vector", key]
-            instance.extract_theory_points = types.MethodType(emulated_extract_theory_points, instance)
-            return instance
-        module.setup_function = setup_wrapper
+        prior_module = self.settings.prior_module
+        if prior_module:
+            if prior_module not in module_names:
+                raise ValueError(f"Module '{prior_module}' not found in pipeline")
+            modules.insert(0, full_modules[module_names.index(prior_module)])
+        else:
+            logger.warning("No prior module found")
+        return modules
 
     def _find_likelihood_modules(self, block: Any) -> list:
         """Find the module that computed each likelihood in the fiducial run.
@@ -138,7 +164,7 @@ class RosePipelineSetupMixin:
             names_by_module.setdefault(module_name, []).append(like_name)
 
         pairs = []
-        for module in self.pipeline.modules:
+        for module in self.full_pipeline.modules:
             names = names_by_module.get(module.name)
             if not names:
                 continue
@@ -151,161 +177,112 @@ class RosePipelineSetupMixin:
             pairs.append((module, names[0]))
         return pairs
 
-    def compute_fiducial_setup_emu_pipeline(self) -> None:
-        """Compute fiducial data vector and set up emulated pipeline.
-        
-        This method:
-        1. Computes fiducial model at parameter center
-        2. Determines pipeline structure for emulation
-        3. Sets up emulated pipeline with emulator module
-        4. Configures fixed inputs and outputs
-        """
-        logger.info("Computing fiducial data vector and setting up emulated pipeline")
-        
-        # Get fiducial parameter vector
-        p = self.pipeline.start_vector()
-        p_unit = self.pipeline.normalize_vector(p)
-        
-        # Run full pipeline to get fiducial results.
-        # Each returned container is a dict keyed by likelihood name so that we
-        # can train one emulator per likelihood downstream.
-        _, data_vectors, self.data, self.inv_cov, errors, block = task(p, self, return_all=True)
+    def install(self, emulators: Dict[str, Any],
+                output_indices: Optional[Dict[str, Optional[np.ndarray]]] = None) -> None:
+        """Make the pipeline use ``emulators``, and optionally remap their outputs."""
+        self.module.data.set_emulator(emulators)
+        if output_indices is not None:
+            self.module.data.output_indices = output_indices
 
-        # Canonical ordering for downstream concatenation (matches task() insertion order).
-        self.likelihood_names = list(data_vectors.keys())
-        self.data_vector_sizes = {name: int(len(v)) for name, v in data_vectors.items()}
-        self.fiducial_data_vector = {name: np.asarray(v) for name, v in data_vectors.items()}
-        self.fiducial_errors = {name: np.asarray(v) for name, v in errors.items()}
-        self.fiducial_vector_metadata = self._extract_vector_metadata(block)
-        self.emulator_output_indices = {name: None for name in self.likelihood_names}
+    def run(self, p: np.ndarray) -> Any:
+        """Run the emulated pipeline at physical parameters ``p``."""
+        return self.pipeline.run_results(p)
 
-        total_size = sum(self.data_vector_sizes.values())
-        logger.info(
-            f"Fiducial data vectors per likelihood: "
-            f"{[(n, self.data_vector_sizes[n]) for n in self.likelihood_names]} "
-            f"(total size={total_size})"
-        )
-        
-        # Determine emulation structure
-        self._setup_emulation_structure(block)
-        
-        # Create emulated pipeline
-        self._create_emulated_pipeline()
-        
-        logger.info("Emulated pipeline setup complete")
-
-    def _setup_emulation_structure(self, block: Any) -> None:
-        """Set up the structure for emulation based on pipeline modules."""
-        # Get module information
-        module_names = [m.name for m in self.pipeline.modules]
-        logger.info(f"Pipeline modules: {module_names}")
-        
-        # Find emulation cutoff point
-        if self.last_emulated_module:
+    def log_posteriors(self, theta: np.ndarray) -> np.ndarray:
+        """Emulated (untempered) log posterior at each row of ``theta``."""
+        logp = np.full(len(theta), -np.inf)
+        for i, p in enumerate(theta):
             try:
-                emu_index = module_names.index(self.last_emulated_module)
-            except ValueError:
-                raise ValueError(f"Module '{self.last_emulated_module}' not found in pipeline")
-        else:
-            emu_index = len(module_names)  # Emulate entire pipeline
-        
-        logger.info(f"Emulation cutoff at module index: {emu_index}")
-        
-        # Get modules to include in emulated pipeline
-        emu_modules = self.pipeline.modules[emu_index + 1:]
-        
-        # Set up fixed inputs
-        fixed_inputs = {(sec, key): block[sec, key] for (sec, key) in self.fixed_keys}
-        logger.info(f"Fixed inputs: {list(fixed_inputs.keys())}")
-        
-        # Build fixed vector for emulator
-        self.fixed_vector = self._build_fixed_vector(block)
-        
-        # Get fiducial chi2 for diagnostics
-        self._extract_fiducial_chi2(block)
-        
-        # Create emulator module
-        emu_module = EmulatorModule.as_module("emulator")
-        self.emu_module = emu_module
-        
-        # Configure emulated modules
-        if emu_modules:
-            # Partial pipeline emulation: prepend emulator module and leave the
-            # remaining pipeline modules (including likelihoods) untouched.
-            emu_modules.insert(0, emu_module)
-        else:
-            # Full pipeline emulation: the emulator supplies the theory
-            # vector that each likelihood module would normally compute.
-            # We copy each likelihood module and patch the copy so that it
-            # reads its own emulated vector written by :class:`EmulatorModule`.
-            patched = []
-            for module, like_name in self._find_likelihood_modules(block):
-                m_copy = copy.copy(module)
-                self.inject_emulator_into_likemodule(m_copy, like_name)
-                patched.append(m_copy)
-            emu_modules = [emu_module, *patched]
+                logp[i] = self.run(p).post
+            except Exception:  # pragma: no cover - defensive
+                pass
+        return logp
 
-        # Add prior modules if they exist
-        if self.prior_module:
-            try:
-                prior_index = module_names.index(self.prior_module)
-                emu_modules.insert(0, self.pipeline.modules[prior_index])
-            except ValueError:
-                raise ValueError(f"Module '{self.prior_module}' not found in pipeline")
-        else:
-            logger.warning("No prior module found")
-        logger.info(f"Emulated modules: {[m.name for m in emu_modules]}")
-        self.emu_modules = emu_modules
-        self.fixed_inputs = fixed_inputs
 
-    def _build_fixed_vector(self, block: Any) -> np.ndarray:
-        """Build vector of fixed parameters for emulator."""
-        fixed_vector = []
-        
-        for (sec, key) in self.fixed_keys:
-            value = block[sec, key]
-            if isinstance(value, (int, float)):
-                fixed_vector.append(value)
+def _read_theory_from_emulator(module: Any, like_name: str) -> None:
+    """Make a likelihood module read its theory vector from the emulator.
+
+    The module's ``extract_theory_points`` is replaced so that it returns
+    ``data_vector/{like_name}_theory_emulated``, which :class:`EmulatorModule`
+    writes. This only works for likelihoods built as classes with an
+    ``extract_theory_points`` method, such as ``GaussianLikelihood``
+    subclasses.
+    """
+    original_setup = module.setup_function
+    key = f"{like_name}_theory_emulated"
+
+    def setup_wrapper(config):
+        instance = original_setup(config)
+        if not hasattr(instance, "extract_theory_points"):
+            raise ValueError(
+                f"ROSE cannot emulate the full pipeline for module "
+                f"'{module.name}': it has no extract_theory_points method. "
+                "Set last_emulated_module and keys instead."
+            )
+
+        def emulated_extract_theory_points(self, block):
+            return block["data_vector", key]
+
+        instance.extract_theory_points = types.MethodType(emulated_extract_theory_points, instance)
+        return instance
+
+    module.setup_function = setup_wrapper
+
+
+def _extract_vector_metadata(block: Any) -> Dict[str, Dict[str, Any]]:
+    """Per-likelihood labels of each element of the data_vector theory values.
+
+    The metadata is keyed by likelihood name, matching the emulated
+    quantities in whole-pipeline emulation.
+    """
+    metadata: Dict[str, Dict[str, Any]] = {}
+    for sec, key in block.keys(section="data_vector"):
+        if not key.endswith("_theory"):
+            continue
+        base_key = key[:-7]
+        item = {
+            "base_key": base_key,
+            "size": int(np.asarray(block[sec, key]).size),
+        }
+        if all(block.has_value(sec, base_key + suffix) for suffix in ("_angle", "_bin1", "_bin2")):
+            item["angle"] = np.asarray(block[sec, base_key + "_angle"]).astype(float)
+            item["bin1"] = np.asarray(block[sec, base_key + "_bin1"]).astype(int)
+            item["bin2"] = np.asarray(block[sec, base_key + "_bin2"]).astype(int)
+
+        # Per-element spectrum name (shear_cl / galaxy_shear_cl / galaxy_cl).
+        # Needed for block-wise amplitude_prefactor; absent or placeholder on
+        # CosmoSIS <= 3.19.
+        name_key = base_key + "_name"
+        if block.has_value(sec, name_key):
+            name_arr = np.asarray(block[sec, name_key])
+            if name_arr.dtype.kind in ("U", "S", "O") and name_arr.size == item["size"]:
+                item["name"] = name_arr.astype(str)
+            elif name_arr.size == item["size"]:
+                item["name"] = name_arr
             else:
-                fixed_vector.extend(np.asarray(value).flatten())
-        
-        return np.array(fixed_vector) if fixed_vector else np.array([])
+                logger.warning(
+                    f"data_vector/{name_key} has unexpected shape {getattr(name_arr, 'shape', None)} (expected {item['size']}); "
+                    "not storing spectrum names.",
+                )
+        metadata[base_key] = item
+    return metadata
 
-    def _extract_fiducial_chi2(self, block: Any) -> None:
-        """Extract fiducial chi2 for diagnostics."""
-        chi2_fid = None
-        for sec, key in block.keys(section="data_vector"):
-            if key.endswith("_chi2"):
-                chi2_fid = block[sec, key]
-                break
-        
-        if chi2_fid is not None:
-            logger.info(f"Fiducial chi2: {chi2_fid:.2f}, cutoff: {self.chi2_cut_off}")
+
+def _fixed_vector(block: Any, fixed_keys) -> np.ndarray:
+    """The ``fixed_keys`` values, flattened into one vector."""
+    values = []
+    for sec, key in fixed_keys:
+        value = block[sec, key]
+        if isinstance(value, (int, float)):
+            values.append(value)
         else:
-            logger.warning("No chi2 value found in fiducial evaluation")
+            values.extend(np.asarray(value).flatten())
+    return np.array(values) if values else np.array([])
 
-    def _create_emulated_pipeline(self) -> None:
-        """Create the emulated pipeline object."""
-        logger.info("Creating emulated pipeline")
-        
-        self.emu_pipeline = LikelihoodPipeline(
-            self.pipeline.options,
-            modules=self.emu_modules,
-            values=self.pipeline.values_file
-        )
-        
-        # Configure emulator module. We pass the canonical ordered list of
-        # likelihood names and the per-likelihood sizes so the module can
-        # iterate emulators in a stable order and write per-likelihood vectors
-        # (`data_vector/{name}_theory_emulated`).
-        self.emu_module.data.set_emulator_info({
-            "fixed_inputs": self.fixed_inputs,
-            "pipeline": self.pipeline,
-            "outputs": self.keys,
-            "sizes": self.data_vector_sizes,
-            "likelihood_names": self.likelihood_names,
-            "nn_model": self.nn_model,
-            "output_indices": self.emulator_output_indices,
-        })
 
-    
+def _log_fiducial_chi2(block: Any, chi2_cut_off: float) -> None:
+    for sec, key in block.keys(section="data_vector"):
+        if key.endswith("_chi2"):
+            logger.info(f"Fiducial chi2: {block[sec, key]:.2f}, cutoff: {chi2_cut_off}")
+            return
+    logger.warning("No chi2 value found in fiducial evaluation")

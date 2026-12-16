@@ -10,9 +10,6 @@ Each network's forward pass is written once, as a function of its parameters,
 its input and an array module: ``numpy`` for ordinary predictions (in float64,
 with no compilation step), or ``jax.numpy`` for training and for gradients in
 the NUTS sampler. Training uses JAX and optax.
-
-Authors: CosmoSIS Team
-License: BSD 2-Clause
 """
 
 import os

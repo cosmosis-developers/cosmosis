@@ -34,7 +34,6 @@ class EmulatorModule(ClassModule):
               full-data-vector mode
             - sizes: dict {likelihood_name: size}
             - likelihood_names: ordered list of likelihood names (canonical order)
-            - nn_model: neural network model type string
             - output_indices: optional dict {name: indices or None}
         """
         self.pipeline = info["pipeline"]
@@ -45,7 +44,6 @@ class EmulatorModule(ClassModule):
         self.likelihood_names: List[str] = list(
             info.get("likelihood_names", list(self.sizes.keys()))
         )
-        self.nn_model = info["nn_model"]
         self.output_indices = info.get("output_indices") or {
             n: None for n in self.likelihood_names
         }

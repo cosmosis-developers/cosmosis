@@ -14,15 +14,22 @@ All options are listed and explained in `sampler.yaml`, which generates the samp
 - `sampler.yaml` - Description and options, used for the documentation
 - `rose_sampler.py` - Main sampler implementation
 - `rose_emulation/` - Everything else used by the sampler:
-  - `config.py` - Configuration handling
-  - `pipeline_setup.py` - Pipeline setup and configuration
-  - `emulator_management.py` - Emulator training and loading
+  - `settings.py` - Reads, checks and holds the options (frozen dataclasses), including presets
+  - `data.py` - `PointSet` (full-pipeline evaluations) and `Chain` (a sampler's output)
+  - `evaluation.py` - Running the full pipeline at training and test points
+  - `training_points.py` - Choosing training and test points, outlier pruning, saving datasets
+  - `pipeline_setup.py` - `EmulatedPipeline`: the pipeline with the emulator in place of the slow modules
+  - `emulators.py` - `EmulatorSet`: training, saving and loading the emulators
   - `nn_emulator.py` - Neural network emulator (the plain MLP)
-  - `data_processing.py` - Data processing and sample generation
-  - `sampling.py` - MCMC sampling methods
+  - `sampling.py` - The emcee and nautilus samplers on the emulated pipeline
+  - `nuts.py` - The NUTS sampler (NumPyro), using the emulators' JAX gradients
+  - `chain_output.py` - Writing chains to the output file, and keeping earlier ones
   - `convergence.py` - Emulator accuracy, Δχ², and Kullback-Leibler divergence (KL) diagnostics
+  - `kl.py` - KL divergence estimators
+  - `checkpoint.py` - Checkpoints for resuming a run
+  - `summary.py` - The end-of-run summary
   - `emulator_module.py` - Emulator module interface
-  - `utils.py` - Utility functions
+  - `utils.py` - Functions run on pool workers, and small helpers
   - `three_by_two/` - Optional extras for tomographic 3x2pt data vectors, only loaded when used:
     - `networks.py` - The `nn_model = EmbMLP`, `SharedTrunkMLP` and `SharedTrunkEmbMLP` networks
     - `shared_trunk.py` - Probe partition and parameter routing for the shared-trunk networks

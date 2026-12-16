@@ -123,7 +123,7 @@ params:
     loss_function: "(string; default=standard) Advanced. Training loss: standard, or weighted_w_cov to weight by the data covariance. Can be set per likelihood"
     n_cycles_per_training: "(integer; default=5) Advanced. Number of training stages, each with a smaller learning rate. Can be set per likelihood"
     learning_rates: "(string; default=1e-2 1e-3 ...) Advanced. Learning rate for each training stage. Can be set per likelihood"
-    batch_sizes: "(string; default=32) Advanced. Batch size for each training stage, or one for all. Grows as the training set grows. Can be set per likelihood"
+    batch_sizes: "(string; default=32) Advanced. Batch size for each training stage, or one for all, used only in the first round. In later rounds ROSE ignores it and uses a fifth of the training points (excluding the validation split) as the batch size. Can be set per likelihood"
     max_epochs: "(string; default=1000 per stage) Advanced. Maximum epochs for each training stage. Can be set per likelihood"
     patience_values: "(string; default=100 per stage) Advanced. Early-stopping patience for each training stage. Can be set per likelihood"
     gradient_accumulation_steps: "(string; default=1 per stage) Advanced. Gradient accumulation steps for each training stage. Can be set per likelihood"

@@ -3,9 +3,8 @@ Checkpointing so that an interrupted ROSE run can be resumed.
 
 A checkpoint holds everything one round passes to the next: the training and
 test sets, the previous tempered chain (used to place new training points),
-the KL-diagnostic history, the emulator version counter and the NumPy random
-state. Emulator models are not included; they are already saved in their
-``emumodel_N`` directories.
+the KL-diagnostic history and the NumPy random state. Emulator models are
+not included; they are already saved in their ``emumodel_N`` directories.
 
 ROSE writes a checkpoint at two points in each round:
 
@@ -32,23 +31,16 @@ CHECKPOINT_VERSION = 1
 EVALUATED = "evaluated"
 COMPLETE = "complete"
 
-# Sampler attributes saved in a checkpoint. Missing ones are skipped.
+# Sampler attributes saved in a checkpoint
 CHECKPOINT_ATTRIBUTES = [
-    # Training set
-    "sample", "unit_sample", "sample_likes", "sample_priors", "sample_posts",
-    "sample_data_vectors", "points_per_iteration", "initial_size_cut",
-    "_pruned_training", "_batch_sizes_ref_n",
+    # Training set, and outliers pruned from it
+    "training_set", "pruned_training",
     # Held-out test set
-    "sample_test", "unit_sample_test", "sample_data_vectors_test",
-    "sample_likes_test", "sample_priors_test", "sample_posts_test",
-    "points_per_iteration_test",
-    # Latest tempered chain, used to choose the next training points
-    "chain", "unit_chain", "chain_logpost", "chain_log_weights", "chain_tempering",
+    "test_set",
+    # Latest chain, used to choose the next training points
+    "chain",
     # Previous-chain summaries for the chain-to-chain KL diagnostic
-    "_kl_prev_chain_moments_all", "_kl_prev_chain_samples_all",
-    "_kl_prev_chain_moments_sel", "_kl_prev_chain_samples_sel",
-    # Emulator model counter
-    "_current_emu_version",
+    "kl_previous",
 ]
 
 
@@ -58,11 +50,7 @@ def checkpoint_path(sampler: Any) -> str:
 
 def save_checkpoint(sampler: Any, stage: str) -> None:
     """Write a checkpoint for the current round at ``stage``."""
-    state = {
-        name: getattr(sampler, name)
-        for name in CHECKPOINT_ATTRIBUTES
-        if hasattr(sampler, name)
-    }
+    state = {name: getattr(sampler, name) for name in CHECKPOINT_ATTRIBUTES}
     checkpoint = {
         "version": CHECKPOINT_VERSION,
         "stage": stage,
